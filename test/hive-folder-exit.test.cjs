@@ -96,7 +96,9 @@ function stubs(hive, events) {
     stopWebhookServer: noop, memory: { stop: noop, palacePath: () => null }, reflector: { stop: noop }, persist: { close: noop },
     heavyLock: { agentsGone: noop }, ptyToAgent: new Map(), ptyManager: { killAll: noop }, roster: { archive: noop },
     resetConfig: noop, writeConfig: noop, bootstrapHiveServices: noop, startSlackServer: noop, reconcileWebhookServer: noop,
-    app: { relaunch: () => events.push({ what: 'relaunch' }), exit: () => events.push({ what: 'exit' }) },
+    decisionsHost: { stop: () => events.push({ what: 'decisions-stop' }), start: async () => { events.push({ what: 'decisions-start' }); return 'off'; } },
+    carryDecisionsState: (...args) => { events.push({ what: 'decisions-carry', args }); return true; },
+    app: { relaunch: () => events.push({ what: 'relaunch' }), exit: () => events.push({ what: 'exit' }), getPath: () => '/app-data' },
     console: quiet
   };
 }
@@ -173,4 +175,28 @@ test('a move whose copy fails goes on committing in the old folder', async (t) =
   hive.commit('hive: after a failed move');
   await hive.commitsSettled();
   assert.notEqual(spawnSync(REAL_GIT, ['rev-parse', 'HEAD'], { cwd: hive.root(), encoding: 'utf8' }).stdout.trim(), before);
+});
+
+test('moving the data folder stops the decisions service first, and carries its record to the copied hive', async (t) => {
+  const oldHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-move-dec-old-')));
+  const newHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-move-dec-new-')));
+  t.after(async () => { await allCommitsIdle(); for (const d of [oldHome, newHome]) fs.rmSync(d, { recursive: true, force: true }); });
+  const hive = withSeatSettings(new HiveManager(() => oldHome));
+  await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: oldHome, isGod: true });
+  await hive.commitsSettled();
+  const events = [];
+  const context = {
+    ...stubs(hive, events),
+    resolve: path.resolve, join: path.join, sep: path.sep, existsSync: fs.existsSync, expandTilde: (p) => p,
+    readConfig: () => ({ harnessHome: oldHome }), ensureHarnessHome: () => ({ ok: true }),
+    cpSync: (src, to, o) => { events.push({ what: 'copy', src }); fs.cpSync(src, to, o); }
+  };
+  const handlers = vm.runInNewContext(liveSource(['config:changeHome'], ['stopHiveCommits']), context);
+  await within(handlers['config:changeHome'](null, { newHome, mode: 'move' }), 10000);
+  const at = (what) => events.findIndex((e) => e.what === what);
+  const hiveCopy = events.findIndex((e) => e.what === 'copy' && e.src === path.join(oldHome, 'hive'));
+  assert.ok(at('decisions-stop') >= 0 && at('decisions-stop') < hiveCopy, 'the service is stopped before the hive is copied');
+  assert.ok(at('decisions-carry') > hiveCopy, 'the record is carried after the copy');
+  assert.deepEqual(events[at('decisions-carry')].args, ['/app-data', path.join(oldHome, 'hive'), path.join(newHome, 'hive')]);
+  assert.ok(at('decisions-carry') < at('exit'));
 });

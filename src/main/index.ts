@@ -64,6 +64,7 @@ import { listIssues, listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import { DecisionsHost } from './decisionsHost';
 import { slackWebApi } from '../core/decisions';
+import { carryDecisionsState } from '../core/decisionsState';
 import {
   WebhookServer,
   type WebhookDispatch, type WebhookEndpointRef, type WebhookInbound, type WebhookTaskStatus
@@ -3681,6 +3682,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { hive.stopRouter(); } catch (e) { console.error('[changeHome] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[changeHome] hookServer.stop:', e); }
   try { stopSlackServer(); } catch (e) { console.error('[changeHome] slack.stop:', e); }
+  try { decisionsHost.stop(); } catch (e) { console.error('[changeHome] decisions.stop:', e); }
   try { stopWebhookServer(); } catch (e) { console.error('[changeHome] webhook.stop:', e); }
   try { memory.stop(); } catch (e) { console.error('[changeHome] memory.stop:', e); }
   try { reflector.stop(); } catch (e) { console.error('[changeHome] reflector.stop:', e); }
@@ -3703,6 +3705,8 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
       }
       // The hive's history lives in the app data folder, keyed by the hive's path; the new path needs a copy of it.
       if (existsSync(join(newHome, 'hive'))) hive.carryGitDirTo(join(newHome, 'hive'));
+      // So is the decisions service's record: asks it posted from the old hive stay its own at the new path.
+      if (existsSync(join(newHome, 'hive'))) carryDecisionsState(app.getPath('userData'), join(oldHome, 'hive'), join(newHome, 'hive'));
     } catch (e) {
       // Copy failed: recover IN PLACE against the unchanged old home (config never
       // repointed) so the user loses nothing, and surface the error — no relaunch.
@@ -3710,6 +3714,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
       bootstrapHiveServices();
       const cfg = readConfig();
       if (cfg.slackEnabled && cfg.slackSigningSecret) void startSlackServer();
+      void decisionsHost.start();
       reconcileWebhookServer();
       return { ok: false, error: `Could not copy data: ${e instanceof Error ? e.message : String(e)}` };
     }

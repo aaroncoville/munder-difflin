@@ -776,3 +776,39 @@ test('a hive folder moved to a new path, its record copied after it, is a new hi
   fs.copyFileSync(recHere, rec);
   assert.equal((await service(moved, fakeSlack(), { statePath: rec }).pass()).posted, 0);
 });
+
+// ---- the app's own move of its home carries the record; nothing else rebinds one ----
+
+/** A hive at `root` with one ask posted to thread 50.1, and its record in `data` vouching for that thread. */
+function postedHive(root, data) {
+  fs.mkdirSync(root, { recursive: true });
+  const file = path.join(root, 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify({ tasks: [card({ humanQA: [{ q: Q, askedAt: 'x', slack: { channel: CH, ts: '50.1' } }] })] }));
+  fs.writeFileSync(path.join(root, 'decisions-activated.json'), '{}');
+  fs.writeFileSync(S.decisionsStatePath(data, root), JSON.stringify({ version: 1, hive: S.hiveIdentity(root), since: OLD, handled: [], optIn: ['c1'],
+    threads: { [`${CH}:50.1`]: { cardId: 'c1', index: 0, q: Q, askedAt: 'x', channel: CH, ts: '50.1' } } }));
+  return file;
+}
+const workspaceWith50 = () => { const ws = fakeSlack(); ws.threads.set('50.1', [{ ts: '50.1', ...OURS }]); ws.say('50.1', AARON, '1'); return ws; };
+
+test('after the app moves its home, a posted ask is still the service\'s: skipped by the listener, and its reply read', async (t) => {
+  const base = tmp(t, 'md-decisions-move-');
+  const data = tmp(t, 'md-decisions-data-');
+  const oldHive = path.join(base, 'home1', 'hive');
+  postedHive(oldHive, data);
+  const oldRecord = S.decisionsStatePath(data, oldHive);
+  // What config:changeHome does: copy the hive, then carry the record.
+  fs.cpSync(oldHive, path.join(base, 'home2', 'hive'), { recursive: true });
+  const newHive = path.join(base, 'home2', 'hive');
+  assert.equal(S.carryDecisionsState(data, oldHive, newHive), true);
+  const rec = JSON.parse(fs.readFileSync(S.decisionsStatePath(data, newHive), 'utf8'));
+  assert.deepEqual([rec.hive, rec.since, rec.optIn, Object.keys(rec.threads)], [S.hiveIdentity(newHive), OLD, ['c1'], [`${CH}:50.1`]]);
+  assert.equal(fs.existsSync(oldRecord), false);
+  assert.equal(fs.existsSync(`${oldRecord}.moved`), true, 'the old record is set aside, not deleted');
+  const file = path.join(newHive, 'tasks.json');
+  const svc = service(file, workspaceWith50(), { statePath: S.decisionsStatePath(data, newHive) });
+  assert.equal(svc.skipsThread(CH, '50.1'), true);
+  assert.equal((await svc.pass()).answered, 1);
+  assert.equal(read(file)[0].humanQA[0].a, '1. SQLite');
+});
+

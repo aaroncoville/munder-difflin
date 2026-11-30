@@ -24,7 +24,7 @@
  * both write it, each changing only its own fields of the record as it is on disk, under `<file>.lock`.
  */
 import { createHash } from 'node:crypto';
-import { linkSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { acquireFileLock, defaultStartTime, releaseFileLock } from './fileLock';
 
@@ -170,4 +170,22 @@ export function updateDecisionsState(path: string, hive: HiveIdentity, mutate: (
   } finally {
     releaseFileLock(lock, own);
   }
+}
+
+/**
+ * Carries the record of the hive at `oldHiveRoot` to the hive at `newHiveRoot`, for the app's own move of its
+ * home folder, which copies the hive to a new path (a new identity). Everything in it is kept; only the identity
+ * changes. The old file is then renamed to `<file>.moved`, not deleted. A record that merely sits beside a hive it
+ * does not match is never used; this is the only path that rebinds one, and it runs only for a hive the app itself
+ * has just copied. Returns whether there was a record to carry.
+ */
+export function carryDecisionsState(dataDir: string, oldHiveRoot: string, newHiveRoot: string): boolean {
+  const oldPath = decisionsStatePath(dataDir, oldHiveRoot);
+  if (!existsSync(oldPath)) return false;
+  const found = updateDecisionsState(oldPath, hiveIdentity(oldHiveRoot), () => null);
+  if (!found) return false;
+  const hive = hiveIdentity(newHiveRoot);
+  updateDecisionsState(decisionsStatePath(dataDir, newHiveRoot), hive, () => ({ ...found, hive }));
+  renameSync(oldPath, `${oldPath}.moved`);
+  return true;
 }
