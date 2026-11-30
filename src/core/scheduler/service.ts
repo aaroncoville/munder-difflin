@@ -226,7 +226,8 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       }
       // A tick still going is waiting on a CLI, or on a read that ends shortly; the writes it makes are synchronous,
       // so the store can close between them, and anything it would still write is judged at the next start.
-      store.close();
+      // A store that fails to close is reported; stop() still resolves, so the app's quit waits for the rest.
+      try { store.close(); } catch (e) { o.log({ kind: 'scheduler-store-close-failed', reason: (e as Error).message }); }
     },
   };
 }

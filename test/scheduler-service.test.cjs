@@ -291,3 +291,12 @@ test('Given a task paused by two lost attempts, when its definition file is re-s
   await resumed.stop(0);
   assert.equal(calls(s.f).length, 1, 'resumed by the re-saved definition');
 });
+
+test('Given a store that fails to close, when the service stops, then stop still resolves, and the failure is logged', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const real = s.o.openStore;
+  const service = V.startSchedulerService({ ...s.o, openStore: () => { const st = real(); const close = st.close.bind(st); let once = true; st.close = () => { close(); if (once) { once = false; throw new Error('close failed'); } }; return st; } });
+  await service.ready;
+  await service.stop(0);
+  assert.match(s.logged.find((e) => e.kind === 'scheduler-store-close-failed')?.reason ?? '', /close failed/);
+});
