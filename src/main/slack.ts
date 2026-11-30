@@ -82,6 +82,9 @@ export interface SlackWebhookServerOptions {
    *  coordinates needed to reply back in the originating thread. May be async
    *  (e.g. to download file attachments before forwarding via IPC). */
   onMessage: (m: SlackInboundMessage) => void | Promise<void>;
+  /** True for a thread whose replies belong to another reader (a question posted for the operator to answer
+   *  there), so its messages are not handed to `onMessage` and no reply is handled twice. */
+  skipThread?: (channel: string, threadTs: string) => boolean;
 }
 
 /** A verified, de-mentioned inbound Slack message plus the coordinates needed to
@@ -122,6 +125,7 @@ export class SlackWebhookServer {
   private readonly signingSecret: string;
   private readonly channelId?: string;
   private readonly onMessage: (m: SlackInboundMessage) => void | Promise<void>;
+  private readonly skipThread?: (channel: string, threadTs: string) => boolean;
   /** Bot's own Slack user id — learned from `authorizations[].user_id` on the
    *  first event_callback. Used to detect <@BOTID> text mentions. */
   private botUserId: string | null = null;
@@ -140,6 +144,7 @@ export class SlackWebhookServer {
     this.signingSecret = opts.signingSecret;
     this.channelId = opts.channelId?.trim() || undefined;
     this.onMessage = opts.onMessage;
+    this.skipThread = opts.skipThread;
   }
 
   /**
@@ -264,7 +269,9 @@ export class SlackWebhookServer {
         const ts = typeof ev.ts === 'string' ? ev.ts : '';
         const thread_ts = (typeof ev.thread_ts === 'string' && ev.thread_ts) || ts;
         // Fire when text is non-empty OR files are attached (file_share may have no caption).
-        if ((text || rawFiles.length > 0) && channel && ts) {
+        let skip = false;
+        try { skip = !!this.skipThread?.(channel, thread_ts); } catch { /* a failing check skips nothing */ }
+        if ((text || rawFiles.length > 0) && channel && ts && !skip) {
           // Dedup: only ONE onMessage (and thus one ack) per logical message. When
           // the app subscribes to both `app_mention` and `message.*`, a single
           // @-mention arrives as TWO event_callbacks that share channel:ts; this
