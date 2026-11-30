@@ -402,6 +402,15 @@ export class HookServer {
     return this.transcriptPaths.get(agentId);
   }
 
+  /** The last tool each seat called, from its PreToolUse frames, by the seat the app spawned. */
+  private lastToolBySeat = new Map<string, string>();
+
+  /** The last tool a seat called, as its hooks reported it (PreToolUse), or undefined before any call. Read by the
+   *  fleet snapshot for a seat that reports no telemetry spans (Codex). */
+  lastToolFor(seatId: string): string | undefined {
+    return this.lastToolBySeat.get(seatId);
+  }
+
   /** The latest context-window accounting for an agent (current tokens + the real
    *  window size), or undefined if no statusLine tick has fired for it yet. */
   contextFor(agentId: string): { tokens: number; limit: number; ts: number } | undefined {
@@ -484,6 +493,9 @@ export class HookServer {
       }
       return {};
     }
+
+    // Recorded before any gate: a call the operator or a gate refuses was still the seat's last tool call.
+    if (event === 'PreToolUse' && seatId && typeof p.tool_name === 'string' && p.tool_name) this.lastToolBySeat.set(seatId, p.tool_name);
 
     // Before every gate and early return below: a finished call must free its heavy-job slot even
     // when the agent is halted or the hook answers with queued context.

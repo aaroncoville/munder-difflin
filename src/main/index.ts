@@ -1538,7 +1538,8 @@ function writeFleetSnapshot(): void {
           tokens,
           usd: lifetime === null ? sessionUsd : Number(lifetime.toFixed(4)),
           sessionUsd,
-          lastTool: spans.length ? spans[spans.length - 1].tool : null,
+          // Telemetry spans where the seat reports them; else what its hooks reported (Codex has no telemetry).
+          lastTool: spans.length ? spans[spans.length - 1].tool : (hookServer.lastToolFor(id) ?? null),
           lastActiveSecAgo: activeAt === null ? null : Math.round((now - activeAt) / 1000),
           inboxBacklog: hive.inboxBacklog(id),
           onHold: !!a.onHold

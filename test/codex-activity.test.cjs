@@ -302,7 +302,7 @@ test('a cached reading is not reused once the worker\'s sessions change', (t) =>
 
 /** Run the real writeFleetSnapshot from index.ts against stubbed surroundings.
  *  Every name it needs is passed in, so a new dependency fails loudly here. */
-function runFleetSnapshot({ root, registry, usage, homes, pull = () => null, ptyForAgent = () => 'pty' }) {
+function runFleetSnapshot({ root, registry, usage, homes, pull = () => null, ptyForAgent = () => 'pty', spans = {}, hookTools = {} }) {
   const source = fs.readFileSync(path.join(REPO, 'src/main/index.ts'), 'utf8');
   const start = source.indexOf('function writeFleetSnapshot(): void {');
   const end = source.indexOf('/** Arm the heartbeat', start);
@@ -316,11 +316,11 @@ function runFleetSnapshot({ root, registry, usage, homes, pull = () => null, pty
     inboxBacklog: () => 0,
     writeFleetSnapshot: (s) => { written = s; }
   };
-  const telemetry = { snapshot: () => ({ usage, spans: {} }) };
+  const telemetry = { snapshot: () => ({ usage, spans }) };
   const usageProvider = { getAgentUsage: pull };
   const costTotals = { refresh: () => {}, usdFor: () => null };
   const breaker = { levelFor: () => 'ok' };
-  const hookServer = { health: () => ({ listening: true }) };
+  const hookServer = { health: () => ({ listening: true }), lastToolFor: (id) => hookTools[id] };
   // eslint-disable-next-line no-new-func
   new Function(
     'hive', 'telemetry', 'costTotals', 'breaker', 'hookServer', 'join',
@@ -721,3 +721,12 @@ test('a reader told which sessions are others\' never counts their rollouts', (t
   assert.equal(newestOwnedRolloutAt(home, { exclude: new Set([S1]), mine: new Set() }), null);
 });
 
+
+test('the snapshot\'s lastTool is the seat\'s last telemetry span, else the last tool its hooks reported', (t) => {
+  const root = tempHome(t);
+  const registry = { cx: { name: 'Cx', provider: 'codex', cwd: root }, cl: { name: 'Cl', provider: 'claude', cwd: root }, idle: { name: 'Idle', provider: 'codex', cwd: root } };
+  const fleet = runFleetSnapshot({ root, registry, usage: [], homes: spawned(), spans: { cl: [{ tool: 'Bash' }, { tool: 'Edit' }] }, hookTools: { cx: 'shell', cl: 'Read' } });
+  assert.equal(fleet.cx.lastTool, 'shell', 'a Codex seat, from its hooks');
+  assert.equal(fleet.cl.lastTool, 'Edit', 'telemetry first where there is any');
+  assert.equal(fleet.idle.lastTool, null, 'nothing known');
+});
