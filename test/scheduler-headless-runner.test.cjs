@@ -136,7 +136,7 @@ function storeWith(t, f, runs) {
   return store;
 }
 
-test('Given launch settings files a dead scheduler left, when the sweep runs, then only those of runs that are over or unknown, named by no running process, are removed; seat files and files a run may still need are kept', async (t) => {
+test('Given launch settings files a dead scheduler left, when the sweep runs, then only those of this hive\'s runs that are over, named by no running process, are removed; unknown files, seat files and files a run may still need are kept', async (t) => {
   const f = floor(t);
   const dir = path.join(f.base, 'app', 'seat-settings');
   fs.mkdirSync(dir, { recursive: true });
@@ -151,9 +151,9 @@ test('Given launch settings files a dead scheduler left, when the sweep runs, th
   const table = async () => [{ pid: 99999, parentPid: 1, pgid: 99999, commandLine: `claude -p --settings ${all.held} --setting-sources ` }];
   const r = await R.sweepLaunchSettings({ store, settingsDir: dir, hiveRoot: f.hiveRoot, processTable: table, now: later });
   assert.equal(r.error, null);
-  assert.deepEqual(r.removed.sort(), [all.done1, all.done2, all.failed, all.unknown].sort());
-  for (const k of ['running', 'ran', 'held', 'again', 'seat', 'interactive']) assert.ok(fs.existsSync(all[k]), `${k} is kept`);
-  for (const k of ['done1', 'done2', 'failed', 'unknown']) assert.ok(!fs.existsSync(all[k]), `${k} is removed`);
+  assert.deepEqual(r.removed.sort(), [all.done1, all.done2, all.failed].sort());
+  for (const k of ['running', 'ran', 'held', 'again', 'seat', 'interactive', 'unknown']) assert.ok(fs.existsSync(all[k]), `${k} is kept`);
+  for (const k of ['done1', 'done2', 'failed']) assert.ok(!fs.existsSync(all[k]), `${k} is removed`);
 });
 
 test('Given a process table that cannot be read, when the sweep runs, then nothing is removed and it says why', async (t) => {
@@ -180,9 +180,9 @@ function sweepFloor(t, runs) {
 }
 const sweep = (s, more = {}) => R.sweepLaunchSettings({ store: s.store, settingsDir: s.dir, hiveRoot: s.f.hiveRoot, processTable: async () => [], now: later, ...more });
 
-test('Given a launch file written less than ten minutes ago, when the sweep runs, then it is kept, though its run is unknown (another hive\'s fresh launch); an old one is removed', async (t) => {
-  const s = sweepFloor(t, []);
-  const fresh = s.file('r-other-hive', 1);
+test('Given a finished run\'s launch file written less than ten minutes ago, when the sweep runs, then it is kept; once old, it is removed', async (t) => {
+  const s = sweepFloor(t, [['r-done', 'done', 1]]);
+  const fresh = s.file('r-done', 1);
   fs.writeFileSync(fresh, '{}');
   assert.deepEqual((await sweep(s, { now: () => Date.now() + 5 * 60_000 })).removed, []);
   assert.ok(fs.existsSync(fresh));
@@ -265,4 +265,43 @@ test('Given a hive folder that cannot be resolved, when the sweep runs, then it 
   assert.deepEqual(r.removed, []);
   assert.match(r.error, /could not be named.*no-such-hive/);
   assert.ok(fs.existsSync(p));
+});
+
+// The seat settings folder is shared by every hive on the machine, and a sweep knows only its own hive's runs: a file
+// is this hive's only when its name is derived from this hive's folder and one of its runs. Any other launch file,
+// however old, belongs to another hive (or to a run this hive no longer knows) and is left alone.
+test('Given another hive\'s finished launch file, however old, when this hive\'s sweep runs, then it is kept', async (t) => {
+  const s = sweepFloor(t, [['r-done', 'done', 1]]);
+  const otherHive = path.join(s.f.base, 'other-hive');
+  fs.mkdirSync(otherHive);
+  const other = headlessLaunchSettingsFile(s.dir, otherHive, AGENT, 'r-done.a1');
+  fs.writeFileSync(other, '{}');
+  const r = await sweep(s, { now: () => Date.now() + 30 * 24 * 3600_000 });
+  assert.equal(r.error, null);
+  assert.deepEqual(r.removed, []);
+  assert.ok(fs.existsSync(other));
+});
+
+test('Given entries whose names are not a launch file\'s exact form, when the sweep runs, then they are left alone and the sweep still removes what it should', async (t) => {
+  const s = sweepFloor(t, [['r-done', 'done', 1]]);
+  const p = s.file('r-done', 1);
+  fs.writeFileSync(p, '{}');
+  const odd = ['launch-[.json', 'launch-(x.json', `launch-${'A'.repeat(64)}.json`, `launch-${'a'.repeat(63)}.json`, `${path.basename(p)}.json`, `launch-${'a'.repeat(64)}-x.json`]
+    .map((n) => path.join(s.dir, n));
+  for (const o of odd) fs.writeFileSync(o, '{}');
+  const r = await sweep(s);
+  assert.equal(r.error, null);
+  assert.deepEqual(r.removed, [p]);
+  assert.deepEqual(r.kept, [], 'they are not launch files, so the sweep does not look at them');
+  for (const o of odd) assert.ok(fs.existsSync(o), `${path.basename(o)} is kept`);
+});
+
+test('Given a file name holding characters a pattern would read as syntax, when a command line is searched for it, then it is found only as a whole name', () => {
+  const name = 'launch-[a+b](c)*.json';
+  assert.equal(R.commandLineNames(`claude --settings /x/${name} -p`, name), true);
+  assert.equal(R.commandLineNames(`claude --settings '/x/${name}'`, name), true);
+  assert.equal(R.commandLineNames(`claude --settings /x/launch-[a+b](c)*.jsonx`, name), false);
+  assert.equal(R.commandLineNames('claude --settings /x/launch-aab(c)json', name), false);
+  assert.equal(R.commandLineNames(`claude /x/pre${name} /y/${name}`, name), true, 'a later whole mention counts');
+  for (const after of ['.', '_', '-', 'a', '0']) assert.equal(R.commandLineNames(`claude /x/${name}${after}`, name), false, `followed by ${after}`);
 });
