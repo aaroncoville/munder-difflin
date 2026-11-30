@@ -368,6 +368,13 @@ export interface HarnessConfig {
    *  done-reply round-trip (a user @-mention → task → result posted back to that
    *  thread) or an agent's own direct in-thread reply — those always stay on. */
   slackProactivePosting?: boolean;
+  /** Post the operator's open questions to Slack and take answers from their threads (decisionsHost.ts).
+   *  Default OFF. Its bot token is its own and lives in the macOS keychain, never here. */
+  decisionsEnabled?: boolean;
+  /** The channel id questions are posted to. */
+  decisionsSlackChannel?: string;
+  /** The Slack user id whose thread replies are taken as answers; every other reply is ignored. */
+  decisionsSlackUserId?: string;
 
   // ─── Free Flow (voice dictation → message queue) ───────────────────────────
   /** Master toggle for Free Flow push-to-talk dictation. Default OFF: with it off
@@ -494,6 +501,7 @@ const DEFAULTS: HarnessConfig = {
   slackChannelId: undefined,
   slackPort: undefined,
   slackProactivePosting: false,
+  decisionsEnabled: false,
   freeflowEnabled: true,
   groqApiKey: undefined,
   freeflowModel: 'whisper-large-v3-turbo',

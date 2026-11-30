@@ -21,6 +21,9 @@ export interface HumanQA {
    *  answering — the question stays on the card (history is preserved) but
    *  openQuestion() stops returning it, so the card leaves ASK ME. */
   dismissedAt?: string;
+  /** This entry's place in the card's humanQA list in tasks.json, which only grows. It names the entry when
+   *  it is answered or dismissed, since two entries may carry the same question and time. */
+  index?: number;
 }
 
 export interface HiveTask {
