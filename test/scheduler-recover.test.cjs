@@ -331,6 +331,14 @@ test('Given a run whose CLI cannot be told for ten minutes, when the scheduler k
   assert.deepEqual(x.signalled, []);
 });
 
+test('Given a run whose own CLI printed a complete result but is still running, when the scheduler starts, then the result is recorded once and its proven CLI is stopped', LIMIT, async (t) => {
+  const x = unsure(t, {}, {}, { stdout: `${JSON.stringify(SUCCESS)}\n` });
+  await x.s.tick();
+  assert.equal(x.store.runs()[0].state, 'done');
+  assert.equal(x.calls.length, 0);
+  assert.deepEqual(x.signalled, [[-LIVE_PID, 'SIGKILL']]);
+});
+
 test('Given a CLI whose start time cannot be read when it is launched, when the read answers on a later try, then its start time is recorded', LIMIT, async (t) => {
   const f = floor(t);
   const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });

@@ -396,8 +396,8 @@ export class Scheduler {
       // proven gone lets the attempt count as lost and the run start again; one that cannot be told is waited for.
       if (run && run.state === 'running' && this.o.runFilesDir) {
         const read = this.readRunResult(run);
-        // Output past the bound from a CLI still running (and proven to be the run's own) is stopped as well.
-        if (read.kind === 'over' && run.runner && await this.cliIdentity(run) === 'own') this.stopSurvivor(run.runner);
+        // A CLI still running (and proven the run's own) after its result is complete, or past the bound, is stopped.
+        if (read.kind !== 'none' && read.kind !== 'unreadable' && run.runner && await this.cliIdentity(run) === 'own') this.stopSurvivor(run.runner);
         if (read.kind !== 'none') {
           this.unsure.delete(run.id);
           const end = this.recordFromFiles(run, lease, read, problem);
