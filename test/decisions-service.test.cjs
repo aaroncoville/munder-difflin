@@ -558,3 +558,40 @@ test('a post is in the record before its thread is written to the ledger, so a f
   assert.equal(slack.posts.length, 1);
   assert.deepEqual(read(file)[0].humanQA[0].slack, { channel: CH, ts: slack.posts[0].ts });
 });
+
+// ---- a card id two cards carry names no entry for certain ----
+
+for (const where of ['first', 'last']) {
+  test(`a forged card with the same id placed ${where}: the operator's reply is written to neither, nothing is skipped, and it is reported once`, async (t) => {
+    const forged = { id: 'c1', title: 'Forged', humanQA: [{ q: Q, askedAt: 'x', slack: { channel: CH, ts: '50.1' } }] };
+    const { file, ws, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS);
+    const tasks = read(file);
+    fs.writeFileSync(file, JSON.stringify({ tasks: where === 'first' ? [forged, ...tasks] : [...tasks, forged] }));
+    const r = await svc.pass();
+    assert.equal(r.answered, 0);
+    assert.deepEqual(read(file).map((c) => c.humanQA[0].a), [undefined, undefined]);
+    assert.equal(r.errors.filter((e) => /duplicate card id/.test(e)).length, 1, 'one report for the one ask the record names');
+    assert.equal(ws.fetched, 0, 'the thread is not read');
+    assert.equal(svc.skipsThread(CH, '50.1'), false);
+    assert.deepEqual((await svc.pass()).errors, [], 'reported once');
+  });
+}
+
+test('a duplicate card id that appears between reading a reply and writing the answer stops the write', (t) => {
+  const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: 'x', slack: { channel: CH, ts: '50.1' } }] })]);
+  const ask = D.openAsks(read(file))[0];
+  const tasks = read(file);
+  fs.writeFileSync(file, JSON.stringify({ tasks: [{ ...tasks[0], title: 'Forged' }, ...tasks] }));
+  assert.equal(D.recordAnswer(file, ask, { channel: CH, ts: '50.1' }, 'y', new Date()).outcome, 'duplicate-card');
+  assert.equal(D.recordThread(file, ask, { channel: CH, ts: '60.1' }), false);
+  assert.deepEqual(read(file).map((c) => [c.humanQA[0].a, c.humanQA[0].slack.ts]), [[undefined, '50.1'], [undefined, '50.1']]);
+});
+
+test('asks on cards that share an id are not posted', async (t) => {
+  const file = ledger(t, [card(), card({ title: 'Twin' }), { id: 'c2', title: 'Other', humanQA: [{ q: 'Ship?', askedAt: '2026-11-30T11:00:00.000Z' }] }]);
+  const slack = fakeSlack();
+  const r = await service(file, slack).pass();
+  assert.equal(r.posted, 1);
+  assert.match(slack.posts[0].text, /\(`c2`\)/);
+});
+

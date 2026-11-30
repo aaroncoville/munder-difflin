@@ -279,10 +279,37 @@ export function decisionsBanner(asks: OpenAsk[]): string {
 }
 
 /** Finds the entry `ask` names in `cards`: same card, same place in its list, same question and time. */
-function locate(cards: unknown[], ask: OpenAsk): { cardIndex: number; card: Card; list: unknown[]; entry: Entry } | null {
-  const cardIndex = cards.findIndex((c) => isObject(c) && c.id === ask.cardId);
-  if (cardIndex < 0) return null;
-  const card = cards[cardIndex] as Card;
+/**
+ * The one card in `cards` with id `id`: its place and the card, or null when there is none, or 'duplicate' when
+ * more than one card has that id. An entry is named by its card's id, so with two such cards no entry can be
+ * named for certain, and nothing is read from or written to either.
+ */
+function soleCard(cards: unknown[], id: string): { cardIndex: number; card: Card } | null | 'duplicate' {
+  let found: { cardIndex: number; card: Card } | null = null;
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i];
+    if (!isObject(c) || c.id !== id) continue;
+    if (found) return 'duplicate';
+    found = { cardIndex: i, card: c };
+  }
+  return found;
+}
+
+/** Card ids that more than one card in `tasks` carries. */
+function duplicateCardIds(tasks: unknown[]): Set<string> {
+  const seen = new Set<string>();
+  const twice = new Set<string>();
+  for (const c of tasks) {
+    if (!isObject(c) || typeof c.id !== 'string') continue;
+    if (seen.has(c.id)) twice.add(c.id); else seen.add(c.id);
+  }
+  return twice;
+}
+
+function locate(cards: unknown[], ask: OpenAsk): { cardIndex: number; card: Card; list: unknown[]; entry: Entry } | null | 'duplicate' {
+  const sole = soleCard(cards, ask.cardId);
+  if (sole === null || sole === 'duplicate') return sole;
+  const { cardIndex, card } = sole;
   if (!Array.isArray(card.humanQA)) return null;
   const entry = card.humanQA[ask.index];
   if (!isObject(entry) || entry.q !== ask.q || entry.askedAt !== ask.askedAt) return null;
@@ -297,7 +324,7 @@ function withEntry(cards: unknown[], at: { cardIndex: number; card: Card; list: 
   return next;
 }
 
-export type RecordOutcome = 'recorded' | 'already-answered' | 'gone' | 'other-thread';
+export type RecordOutcome = 'recorded' | 'already-answered' | 'gone' | 'other-thread' | 'duplicate-card';
 
 /**
  * Writes `answer`, taken from `thread`, into the ask's entry. Under the lock the entry must still be there and
@@ -308,6 +335,7 @@ export function recordAnswer(ledgerPath: string, ask: OpenAsk, thread: DecisionT
   let result: { outcome: RecordOutcome; existing?: string } = { outcome: 'gone' };
   updateTaskLedgerFile(ledgerPath, (cards) => {
     const at = locate(cards, ask);
+    if (at === 'duplicate') { result = { outcome: 'duplicate-card' }; return null; }
     if (!at) { result = { outcome: 'gone' }; return null; }
     if (nonEmpty(at.entry.a) || at.entry.dismissedAt) {
       result = { outcome: 'already-answered', ...(nonEmpty(at.entry.a) ? { existing: at.entry.a as string } : {}) };
@@ -329,7 +357,7 @@ export function recordThread(ledgerPath: string, ask: OpenAsk, thread: DecisionT
   let wrote = false;
   updateTaskLedgerFile(ledgerPath, (cards) => {
     const at = locate(cards, ask);
-    if (!at || threadOf(at.entry)) return null;
+    if (!at || at === 'duplicate' || threadOf(at.entry)) return null;
     wrote = true;
     return withEntry(cards, at, ask.index, { ...at.entry, slack: thread });
   }, options);
@@ -415,8 +443,11 @@ export class DecisionsService {
     const report: DecisionsPassReport = { open: 0, posted: 0, carried: 0, older: 0, answered: 0, errors: [] };
     const now = this.opts.now ?? (() => new Date());
     let asks: OpenAsk[];
+    let duplicates: Set<string>;
     try {
-      asks = openAsks(readTasks(this.opts.ledgerPath));
+      const tasks = readTasks(this.opts.ledgerPath);
+      asks = openAsks(tasks);
+      duplicates = duplicateCardIds(tasks);
     } catch (e) {
       report.errors.push(`ledger unreadable: ${(e as Error).message}`);
       return report;
@@ -435,6 +466,9 @@ export class DecisionsService {
       if (!me.ok) { report.errors.push(`auth.test: ${me.error}`); return report; }
       this.botId = me.botId;
     }
+    // An ask on a card whose id another card shares cannot be named for certain: it is neither posted nor read.
+    for (const ask of asks) if (duplicates.has(ask.cardId)) this.distrust(ask, 'duplicate card id', report);
+    asks = asks.filter((a) => !duplicates.has(a.cardId));
     const plan = planPosts(asks, state, this.opts.postsPerPass ?? POSTS_PER_PASS);
     report.carried = plan.carried.length;
     report.older = plan.older.length;
@@ -479,7 +513,8 @@ export class DecisionsService {
       const state = this.state ?? readDecisionsState(this.opts.statePath);
       const r = state?.threads[`${channel}:${threadTs}`];
       if (!state || !r) return false;
-      const card = readTasks(this.opts.ledgerPath).find((c) => isObject(c) && c.id === r.cardId) as Card | undefined;
+      const sole = soleCard(readTasks(this.opts.ledgerPath), r.cardId);
+      const card = sole && sole !== 'duplicate' ? sole.card : undefined;
       const entry = card && Array.isArray(card.humanQA) ? card.humanQA[r.index] : undefined;
       if (!isObject(entry) || entry.q !== r.q || entry.askedAt !== r.askedAt) return false;
       const named = threadOf(entry);
@@ -538,6 +573,7 @@ export class DecisionsService {
           : 'This question was dismissed, so your reply was not recorded.');
       }
       if (outcome === 'other-thread') this.distrust(ask, 'the entry no longer names this thread', report);
+      if (outcome === 'duplicate-card') this.distrust(ask, 'duplicate card id', report);
       return false;
     }
     return false;
