@@ -22,7 +22,7 @@ import { join } from 'node:path';
 import { writeOutboxMessage } from '../headlessStream';
 import type { GroupProcRow } from '../processGroups';
 import { sweepLaunchSettings } from './headlessRunner';
-import { Scheduler, type Runner } from './scheduler';
+import { lostSpendOf, Scheduler, type Runner } from './scheduler';
 import type { SchedulerStore } from './store';
 import { importTaskDefinition } from './task';
 
@@ -57,6 +57,8 @@ export interface SchedulerServiceOptions {
   /** Told after every tick which tasks are paused because their runs' cost rows could not be written, for the task
    *  board. */
   onPaused?: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+  /** Told after every tick which runs spent what could not be known (no cost row), for the task board. */
+  onLost?: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
   /** The private folder the runner's CLI writes its output files to (Scheduler runFilesDir). */
   runFilesDir?: string;
   /** Told why the scheduler did not start, when it is on but cannot start (core.db cannot be opened). */
@@ -142,6 +144,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       try {
         const r = await s.tick();
         try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs }))); } catch { /* the board is told on the next tick */ }
+        try { if (o.onLost && !stopped) o.onLost(lostSpendOf(store)); } catch { /* the board is told on the next tick */ }
         const row = { ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused };
         // A state that lasts (a run waiting for a limit to reset, a paused task, a clock ahead) is logged when it
         // starts and when it changes, not on every tick.

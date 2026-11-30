@@ -30,6 +30,7 @@ function deps(t, more = {}) {
         appendLog: (e) => logged.push(e),
         scheduledRunSeat: () => { throw new Error('no seat'); },
         setScheduledPaused: () => {},
+        setScheduledLost: () => {},
         setSchedulerNotStarted: (why) => notStarted.push(why),
       },
       openStore: () => { throw new Error('core.db: its scheduler tables are at schema version 9, newer than version 3'); },

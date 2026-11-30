@@ -481,6 +481,8 @@ export interface CostLedgerStatus {
   scheduledPaused?: Array<{ taskId: string; runs: string[] }>;
   /** Why the scheduler, switched on, did not start; absent when it started or is off. */
   schedulerNotStarted?: string;
+  /** Scheduled runs that spent what could not be known (no cost row was written for them); absent when none. */
+  scheduledLost?: Array<{ taskId: string; runId: string; reason: string }>;
 }
 
 /** How long, when the app quits, writing the queued cost rows may take in all, lock waits included. */
@@ -4291,6 +4293,19 @@ export class HiveManager {
   /** Scheduled tasks paused because their runs' cost rows could not be written, as the scheduler last reported. */
   private scheduledPaused: Array<{ taskId: string; runs: string[] }> = [];
 
+  /** Scheduled runs whose spend could not be known, as the scheduler last reported (shown on the task board). */
+  private scheduledLost: Array<{ taskId: string; runId: string; reason: string }> = [];
+
+  /** Takes the scheduler's runs whose spend could not be known (after each tick) and tells the window when they
+   *  change, on the cost rows' status. */
+  setScheduledLost(lost: ReadonlyArray<{ taskId: string; runId: string; reason: string }>): void {
+    const next = lost.map((l) => ({ taskId: l.taskId, runId: l.runId, reason: l.reason }));
+    if (JSON.stringify(next) === JSON.stringify(this.scheduledLost)) return;
+    this.scheduledLost = next;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
+
   /** Why the scheduler, switched on, did not start (shown on the task board), or null. */
   private schedulerNotStarted: string | null = null;
 
@@ -4325,6 +4340,7 @@ export class HiveManager {
       failing: this.costLedgerFailing, seq: this.costLedgerSeq,
       ...(this.scheduledPaused.length ? { scheduledPaused: this.scheduledPaused } : {}),
       ...(this.schedulerNotStarted ? { schedulerNotStarted: this.schedulerNotStarted } : {}),
+      ...(this.scheduledLost.length ? { scheduledLost: this.scheduledLost } : {}),
     };
   }
 

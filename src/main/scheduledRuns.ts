@@ -26,6 +26,7 @@ export interface ScheduledRunsDeps {
     appendLog: (event: Record<string, unknown>) => void;
     scheduledRunSeat: () => HeadlessRunnerSeat;
     setScheduledPaused: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+    setScheduledLost: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
     setSchedulerNotStarted: (why: string | null) => void;
   };
   /** Opens core.db for the hive at `hiveRoot`. */
@@ -79,6 +80,7 @@ export function startScheduledRuns(d: ScheduledRunsDeps): SchedulerService | nul
       runner: () => (d.makeRunner ?? headlessStreamRunner)({ ...d.hive.scheduledRunSeat(), outputDir: runFilesDir }),
       // Paused tasks, and a scheduler that did not start, reach the task board on the cost rows' notice line.
       onPaused: (paused) => d.hive.setScheduledPaused(paused),
+      onLost: (lost) => d.hive.setScheduledLost(lost),
       onNotStarted: notStarted,
     });
   } catch (e) {

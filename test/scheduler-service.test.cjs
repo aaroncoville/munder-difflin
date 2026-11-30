@@ -216,3 +216,18 @@ test('Given a scheduler whose runner cannot be built, when it starts, then it do
   assert.match(told[0] ?? '', /no seat settings folder/);
   await service.stop(0);
 });
+
+test('Given runs whose spend could not be known, when the scheduler ticks, then they are reported after every tick, for the board', LIMIT, async (t) => {
+  const s = setup(t, {});
+  fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.putTask(taskDef(s.f), at(0, 6));
+  store.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, attempt, failure, lost_attempts, lost_reason) VALUES ('r-l', 'daily-scan', '2026-11-20T07:19', ?, 'failed', ?, 1, 1, 'x', 1, 'attempt 1: lost')`)
+    .run(at(0, 7, 19), JSON.stringify(taskDef(s.f)));
+  store.close();
+  const reports = [];
+  const service = V.startSchedulerService({ ...s.o, now: () => at(0, 8), onLost: (l) => reports.push(l) });
+  await service.ready;
+  t.after(() => service.stop(0));
+  assert.deepEqual(reports.at(-1), [{ taskId: 'daily-scan', runId: 'r-l', reason: 'attempt 1: lost' }]);
+});
