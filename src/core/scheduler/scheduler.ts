@@ -57,6 +57,9 @@
  * SQLite write) leaves the run "running" with a process that is gone, so it counts as an interrupted attempt and is
  * run again while attempts remain; the ledger then has one row, for the second turn.
  *
+ * No run starts without a spend cap: a frozen definition whose maxBudgetUsd is not a positive number (one stored by
+ * some other way than importTaskDefinition, which refuses it) fails before its runner is called.
+ *
  * A runner that throws marks the run failed with its reason; it writes no cost row and no mail, and is not retried. A
  * run whose CLI did not succeed (a usage limit, a budget stop, an error) gets its cost row as any other, and is marked
  * failed with the CLI's reason, never done.
@@ -396,6 +399,12 @@ export class Scheduler {
   private async execute(claimed: StoredRun, lease: HeldLease, problem: (error: string) => void): Promise<StoredRun['state']> {
     let run = claimed;
     if (run.state === 'claimed' || run.state === 'running') {
+      const cap = run.snapshot.maxBudgetUsd as unknown;
+      if (typeof cap !== 'number' || !(cap > 0)) {
+        this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?",
+          `the task has no spend cap (maxBudgetUsd is ${JSON.stringify(cap) ?? 'missing'}), and no scheduled run starts without one`, this.now(), run.id);
+        return 'failed';
+      }
       if (run.attempt >= MAX_RUN_ATTEMPTS) {
         this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?",
           `the run was interrupted after each of its ${run.attempt} attempts (the scheduler stopped while its runner worked); it is not started again`, this.now(), run.id);
