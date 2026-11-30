@@ -60,6 +60,12 @@
  * No run starts without a spend cap: a frozen definition whose maxBudgetUsd is not a positive number (one stored by
  * some other way than importTaskDefinition, which refuses it) fails before its runner is called.
  *
+ * Usage limits. A run the CLI stopped because the account's usage limit was reached (usageLimit.ts) is marked failed
+ * and, when the CLI said when the limit resets, re-queued: a run of its own (its own id, cost row and done mail) for the
+ * same slot and frozen definition, claimed in the same write, that starts no earlier than the reset. A limit whose
+ * reset time cannot be read is not re-queued. Only the latest slot runs, so a re-queued run still waiting when the
+ * task's next slot falls due gives way to that slot.
+ *
  * A runner that throws marks the run failed with its reason; it writes no cost row and no mail, and is not retried. A
  * run whose CLI did not succeed (a usage limit, a budget stop, an error) gets its cost row as any other, and is marked
  * failed with the CLI's reason, never done.
@@ -76,6 +82,7 @@ import { headlessCostRow, headlessDoneMessage, writeOutboxMessage } from '../hea
 import { leaseStatus, ownsLease, releaseLease, renewLease, takeLease, type HeldLease, type LeaseStatus } from './lease';
 import type { RunnerProcess, SchedulerStore, StoredRun } from './store';
 import { slotAtOrBefore, type ScheduledTask, type Slot } from './task';
+import { usageLimitStop } from './usageLimit';
 
 /** What a runner is given: the run, the definition frozen at claim, and the cap to pass as --max-budget-usd. */
 export interface RunJob {
@@ -288,6 +295,17 @@ export class Scheduler {
         if (end !== 'ran') report.ran.push({ taskId, runId: done.id, slot: done.slot, state: end });
       }
       let run = this.openRun(taskId);
+      if (run && run.state === 'claimed' && run.notBefore !== null && run.notBefore > now) {
+        const due = this.dueSlot(def, createdAt, now);
+        if (!due) {
+          report.skipped.push({ taskId, reason: `task ${taskId}: run ${run.id} was stopped by a usage limit and waits for it; the limit resets at ${new Date(run.notBefore).toISOString()}, and the run starts then` });
+          return;
+        }
+        this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?",
+          `the run waited for a usage limit to reset, and the task's slot ${due.key} fell due first; only the latest slot runs, so this one gives way to it`, now, run.id);
+        report.ran.push({ taskId, runId: run.id, slot: run.slot, state: 'failed' });
+        run = null;
+      }
       if (run && run.state === 'running' && !run.runner && run.runnerMarker) {
         const why = await this.adoptUnrecorded(run, lease);
         if (why) {
@@ -450,6 +468,8 @@ export class Scheduler {
       return 'ran';
     }
     const cli = (run.outcome as RunnerOutcome).run;
+    const limit = cli.ok ? null : usageLimitStop(cli);
+    if (limit) return this.requeue(run, lease, limit.resetAt);
     if (!cli.ok) {
       const why = cli.error ?? `the CLI ended ${cli.outcome}${cli.subtype ? ` (${cli.subtype})` : ''}`;
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, effects_error = NULL, ended_at = ? WHERE id = ?", `the run did not succeed: ${why}`, this.now(), run.id);
@@ -457,6 +477,28 @@ export class Scheduler {
     }
     this.guarded(lease, "UPDATE scheduler_runs SET state = 'done', effects_error = NULL, ended_at = ? WHERE id = ?", this.now(), run.id);
     return 'done';
+  }
+
+  /** Ends a run the CLI stopped because of a usage limit: when the limit's reset time is known, a run of its own for
+   *  the same slot, with the same frozen definition, is queued to start then, in the same write that ends this one. */
+  private requeue(run: StoredRun, lease: HeldLease, resetAt: number | null): StoredRun['state'] {
+    const now = this.now();
+    if (resetAt === null) {
+      this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, effects_error = NULL, ended_at = ? WHERE id = ?",
+        'the run was stopped by a usage limit, and the reset time could not be read from the CLI\'s output, so it is not re-queued', now, run.id);
+      return 'failed';
+    }
+    const m = /^(.*)~limit(\d+)$/.exec(run.slot);
+    const slot = m ? `${m[1]}~limit${Number(m[2]) + 1}` : `${run.slot}~limit1`;
+    const id = runIdFor(run.taskId, slot);
+    this.store.write(() => {
+      if (!ownsLease(this.store, lease)) throw new LeaseLost(`the lease on task ${lease.taskId} was taken over`);
+      this.store.db.prepare(`INSERT OR IGNORE INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, not_before)
+        VALUES (?, ?, ?, ?, 'claimed', ?, ?, ?)`).run(id, run.taskId, slot, run.slotAt, JSON.stringify(run.snapshot), now, resetAt);
+      this.store.db.prepare("UPDATE scheduler_runs SET state = 'failed', failure = ?, effects_error = NULL, ended_at = ? WHERE id = ?")
+        .run(`the run was stopped by a usage limit; it is re-queued as run ${id}, to start when the limit resets at ${new Date(resetAt).toISOString()}`, now, run.id);
+    });
+    return 'failed';
   }
 
   private writeEffects(run: StoredRun, lease: HeldLease): void {
@@ -523,7 +565,7 @@ export interface SchedulerStatus {
   /** Tasks whose newest run is for a slot after `now` (see TickReport.ahead). */
   ahead: Array<{ taskId: string; slot: string; slotAt: number }>;
   /** Runs claimed but not yet done or failed. */
-  openRuns: Array<Pick<StoredRun, 'id' | 'taskId' | 'slot' | 'state' | 'attempt' | 'runner' | 'effectsError'>>;
+  openRuns: Array<Pick<StoredRun, 'id' | 'taskId' | 'slot' | 'state' | 'attempt' | 'runner' | 'effectsError' | 'notBefore'>>;
 }
 
 /** What the scheduler is doing, for a caller to read: a hung holder shows as a lease in state "hung". */
@@ -532,6 +574,6 @@ export function schedulerStatus(store: SchedulerStore, o: { now?: number; startT
     leases: leaseStatus(store, o.now ?? Date.now(), { startTime: o.startTime }),
     ahead: store.tasks().flatMap((t) => { const a = newestAhead(store, t.def.id, o.now ?? Date.now()); return a ? [{ taskId: t.def.id, ...a }] : []; }),
     openRuns: store.runs().filter((r) => r.state !== 'done' && r.state !== 'failed')
-      .map((r) => ({ id: r.id, taskId: r.taskId, slot: r.slot, state: r.state, attempt: r.attempt, runner: r.runner, effectsError: r.effectsError })),
+      .map((r) => ({ id: r.id, taskId: r.taskId, slot: r.slot, state: r.state, attempt: r.attempt, runner: r.runner, effectsError: r.effectsError, notBefore: r.notBefore })),
   };
 }

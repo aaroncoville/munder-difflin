@@ -97,14 +97,14 @@ const V1 = `CREATE TABLE core_schema (module TEXT PRIMARY KEY, version INTEGER N
   INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at) VALUES ('r1', 'a', '2026-11-21T07:00', 1, 'claimed', '{}', 1);`;
 
 for (const [name, extra] of [['without the runner columns', ''], ['that already carries the runner columns', 'ALTER TABLE scheduler_runs ADD COLUMN runner_pid INTEGER; ALTER TABLE scheduler_runs ADD COLUMN runner_pgid INTEGER; ALTER TABLE scheduler_runs ADD COLUMN runner_host TEXT; ALTER TABLE scheduler_runs ADD COLUMN runner_started TEXT;']]) {
-  test(`Given a version-1 core.db ${name}, when the store opens it, then it is brought to version 2 with its runs kept and the runner columns in place`, (t) => {
+  test(`Given a version-1 core.db ${name}, when the store opens it, then it is brought to the current version with its runs kept and the runner columns in place`, (t) => {
     const f = floor(t);
     const raw = new DatabaseSync(f.dbPath);
     raw.exec(V1 + extra);
     raw.close();
     const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
     t.after(() => store.close());
-    assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, 2);
+    assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, S.SCHEDULER_SCHEMA_VERSION);
     const cols = store.db.prepare('PRAGMA table_info(scheduler_runs)').all().map((c) => c.name);
     for (const c of ['runner_pid', 'runner_pgid', 'runner_host', 'runner_started']) assert.ok(cols.includes(c), c);
     assert.equal(store.run('r1').runner, null);
@@ -112,3 +112,17 @@ for (const [name, extra] of [['without the runner columns', ''], ['that already 
     assert.equal(store.run('r1').runner.pid, 7);
   });
 }
+
+test('Given a version-2 core.db, when the store opens it, then it is brought to version 3 with its runs kept and each run free to start at once', (t) => {
+  const f = floor(t);
+  const raw = new DatabaseSync(f.dbPath);
+  raw.exec(V1.replace("VALUES ('scheduler', 1)", "VALUES ('scheduler', 2)")
+    + ['runner_pid INTEGER', 'runner_pgid INTEGER', 'runner_host TEXT', 'runner_started TEXT', 'runner_marker TEXT', 'effects_error TEXT'].map((c) => `ALTER TABLE scheduler_runs ADD COLUMN ${c};`).join(' '));
+  raw.close();
+  const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
+  t.after(() => store.close());
+  assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, 3);
+  assert.equal(store.run('r1').notBefore, null);
+  store.db.prepare('UPDATE scheduler_runs SET not_before = 5 WHERE id = ?').run('r1');
+  assert.equal(store.run('r1').notBefore, 5);
+});
