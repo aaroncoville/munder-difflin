@@ -1628,6 +1628,7 @@ let slackServer: SlackWebhookServer | null = null;
 const decisionsHost = new DecisionsHost({
   settings: () => readConfig(),
   ledgerPath: () => { const root = hive.root(); return root ? join(root, 'tasks.json') : null; },
+  statePath: () => join(app.getPath('userData'), 'decisions-state.json'),
   makeSlack: (token) => slackWebApi(token),
   log: (event) => { if (hive.root()) hive.appendLog(event); },
   onAnswered: (ask, answer) => {

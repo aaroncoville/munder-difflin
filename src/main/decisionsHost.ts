@@ -9,11 +9,10 @@
  *
  * Deliberately free of any `electron` import so it can be tested as a plain Node module.
  */
-import { execFile } from 'node:child_process';
 import { DecisionsService, type DecisionsSlack, type OpenAsk } from '../core/decisions';
+import { readKeychainToken } from '../core/decisionsToken';
 
-export const KEYCHAIN_SERVICE = 'hush-house-decisions-slack';
-export const KEYCHAIN_ACCOUNT = 'bot-token';
+export { KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, readKeychainToken, type RunFile } from '../core/decisionsToken';
 export const DECISIONS_INTERVAL_MS = 30_000;
 /** How long one ledger write waits for the lock. The service runs on the app's main thread, where a wait blocks
  *  every window, so it waits as briefly as the app's own task writes and tries again on the next pass. */
@@ -25,27 +24,14 @@ export interface DecisionsSettings {
   decisionsSlackUserId?: string;
 }
 
-/** Runs a program by absolute path with no shell and returns its stdout, or null on any failure. */
-export type RunFile = (file: string, args: string[], timeoutMs: number) => Promise<string | null>;
-
-const runFile: RunFile = (file, args, timeoutMs) => new Promise((resolve) => {
-  execFile(file, args, { timeout: timeoutMs, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } }, (err, stdout) => resolve(err ? null : String(stdout)));
-});
-
-/** The bot token from the login keychain, or null when there is none or it cannot be read (and on any platform but macOS). */
-export async function readKeychainToken(run: RunFile = runFile, platform: string = process.platform): Promise<string | null> {
-  if (platform !== 'darwin') return null;
-  const out = await run('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT, '-w'], 5_000);
-  const token = out?.trim();
-  return token ? token : null;
-}
-
 export type DecisionsHostState = 'off' | 'incomplete' | 'no-hive' | 'no-token' | 'running';
 
 export interface DecisionsHostDeps {
   settings: () => DecisionsSettings;
   /** `<hive>/tasks.json`, or null with no hive. */
   ledgerPath: () => string | null;
+  /** The service's own record (decisionsState.ts), in the app's data folder. */
+  statePath: () => string;
   readToken?: () => Promise<string | null>;
   makeSlack: (token: string) => DecisionsSlack;
   onAnswered?: (ask: OpenAsk, answer: string) => void;
@@ -73,7 +59,7 @@ export class DecisionsHost {
     const token = await (this.deps.readToken ?? (() => readKeychainToken()))();
     if (!token) return this.say('no-token');
     this.service = new DecisionsService({
-      ledgerPath, channel, userId, slack: this.deps.makeSlack(token), onAnswered: this.deps.onAnswered, log: this.deps.log,
+      ledgerPath, channel, userId, statePath: this.deps.statePath(), slack: this.deps.makeSlack(token), onAnswered: this.deps.onAnswered, log: this.deps.log,
       ledger: { waitMs: DECISIONS_LEDGER_WAIT_MS },
     });
     this.timer = setInterval(() => { void this.tick(); }, this.deps.intervalMs ?? DECISIONS_INTERVAL_MS);

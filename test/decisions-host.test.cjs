@@ -15,7 +15,7 @@ function hiveLedger(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-host-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'tasks.json');
-  fs.writeFileSync(file, JSON.stringify({ tasks: [{ id: 'c1', title: 'T', humanQA: [{ q: 'Ship it?', askedAt: 'x' }] }] }));
+  fs.writeFileSync(file, JSON.stringify({ tasks: [{ id: 'c1', title: 'T', postToSlack: true, humanQA: [{ q: 'Ship it?', askedAt: 'x' }] }] }));
   return file;
 }
 
@@ -24,6 +24,7 @@ function host(t, settings, token = 'xoxb-fake', ledgerPath = hiveLedger(t)) {
   const h = new H.DecisionsHost({
     settings: () => settings,
     ledgerPath: () => ledgerPath,
+    statePath: () => path.join(path.dirname(ledgerPath), 'decisions-state.json'),
     readToken: async () => { calls.token++; return token; },
     makeSlack: () => {
       calls.slack++;
