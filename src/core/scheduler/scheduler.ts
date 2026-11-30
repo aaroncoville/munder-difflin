@@ -844,7 +844,7 @@ export class Scheduler {
     report.paused.push({ taskId: def.id, runs, lost, reason: lost
       ? `task ${def.id}: paused, because ${lost} attempts of its runs (${runs.join(', ')}) ended with unknown spend, which can never be recorded: re-save the task's definition file to resume it`
       : `task ${def.id}: paused, because ${runs.length} of its runs (${runs.join(', ')}) have spent and their cost rows could not be written; no run of it starts until they are recorded, which is tried on every tick` });
-    try { this.notifyPaused(def, unrecorded.length ? unrecorded : lostRuns(this.store, def.id)); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
+    try { this.notifyPaused(def, lost || !unrecorded.length ? lostRuns(this.store, def.id) : unrecorded, lost); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
     return true;
   }
 
@@ -903,10 +903,19 @@ export class Scheduler {
 
   /** Tells god, once per pause, that the task is paused: from the seat's outbox, under an id derived from the run
    *  that paused it, so a later tick finds it there (or filed under .sent) and does not write it again. */
-  private notifyPaused(def: ScheduledTask, unrecorded: StoredRun[]): void {
+  private notifyPaused(def: ScheduledTask, unrecorded: StoredRun[], lost: number): void {
     const last = unrecorded[unrecorded.length - 1];
-    const id = `${new Date(last.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-paused-${last.id}`;
+    const id = `${new Date(last.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-paused-${lost ? 'lost-' : ''}${last.id}`;
     if (mailWritten(join(this.o.hiveRoot, 'agents', def.agentId, 'outbox'), id)) return;
+    if (lost) {
+      // Spend that could not be known has no row to write later: only the operator can resume the task.
+      const body = [
+        `The scheduled task ${def.id} is paused: ${lost} runs ended with unknown spend; re-save the task's definition file to resume.`,
+        ...unrecorded.map((r) => `- ${r.id} (slot ${r.slot}): ${r.lostReason ?? 'no reason stored'}`),
+      ].join('\n');
+      writeOutboxMessage(this.o.hiveRoot, def.agentId, { id, to: 'god', act: 'inform', subject: `Scheduled task ${def.id} paused: runs ended with unknown spend`, body, created_at: new Date(this.now()).toISOString() });
+      return;
+    }
     const body = [
       `The scheduled task ${def.id} is paused: ${unrecorded.length} of its runs have spent, and their cost rows could not be written to the cost ledger.`,
       ...unrecorded.map((r) => `- ${r.id} (slot ${r.slot}): ${r.effectsError ?? 'no reason stored'}`),

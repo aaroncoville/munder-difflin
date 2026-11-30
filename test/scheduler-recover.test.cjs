@@ -233,6 +233,10 @@ test('Given two attempts lost while the app was closed, when the task\'s next sl
   assert.equal(x.store.runs()[0].lostAttempts, 2);
   assert.equal(r.paused.length, 1);
   assert.equal(x.calls.length, 0, 'no further attempt while paused');
+  const told = mail(x.f).filter((m) => m.to === 'god' && /paused/.test(m.subject));
+  assert.equal(told.length, 1);
+  assert.match(told[0].body, /2 runs ended with unknown spend; re-save the task's definition file to resume/);
+  assert.doesNotMatch(told[0].body, /goes on by itself|cost rows could not be written/, 'nothing here clears by itself');
 });
 
 test('Given a complete result that finished past the run\'s time limit, when it is recovered, then the run fails as past its limit, its cost is recorded from the result, and no done mail is sent', LIMIT, async (t) => {
