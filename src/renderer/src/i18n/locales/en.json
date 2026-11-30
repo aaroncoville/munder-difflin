@@ -1193,6 +1193,7 @@
     "scheduledTaskPausedLost": "Scheduled task {{id}} is paused: {{count}} runs ended with unknown spend; re-save its definition to resume.",
     "schedulerNotStarted": "Scheduled runs are switched on but did not start, so no scheduled task runs until this is fixed and the app is started again:",
     "scheduledRunLost": "Scheduled run {{run}} of {{id}} spent what could not be recorded (no cost row):",
+    "scheduledRunUnconfirmed": "Scheduled task {{id}}: cannot confirm whether its run is still going.",
     "moveNotSaved": "\"{{title}}\" was not moved: {{error}}",
     "slackCardNotSaved": "The Slack message \"{{title}}\" was not added to the board, so its thread will not get a reply when the work is done: {{error}}",
     "taskTitle": "TASK",

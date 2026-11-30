@@ -139,6 +139,14 @@ test('a scheduled run whose spend could not be known is shown on the notice line
   assert.ok(shown(b.view).includes('its result could not be read'));
 });
 
+test('a scheduled run whose CLI cannot be confirmed as still going is shown on the notice line', async () => {
+  const b = board();
+  await b.answer({ failing: null, seq: 1, scheduledUnconfirmed: [{ taskId: 'daily-scan', runId: 'r-1', since: 5 }] });
+  assert.match(shown(b.view), /Scheduled task daily-scan: cannot confirm whether its run is still going/);
+  b.push({ failing: null, seq: 2 });
+  assert.doesNotMatch(shown(b.view), /cannot confirm/);
+});
+
 test('a scheduled task paused by runs whose spend is unknown says how to resume it', async () => {
   const b = board();
   await b.answer({ failing: null, seq: 1, scheduledPaused: [{ taskId: 'daily-scan', runs: ['r-1'], lost: 2 }] });

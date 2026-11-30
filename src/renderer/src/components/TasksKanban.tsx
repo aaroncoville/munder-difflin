@@ -170,11 +170,11 @@ export function TasksKanban() {
   // is shown on the same notice line until they are written again; it is not the user's to close.
   // It listens before it asks, and keeps whichever status is newest by its sequence number, so an answer to the opening
   // question that is older than an event already heard never overwrites it.
-  const [costLedgerFailing, setCostLedgerFailing] = useState<{ failing: string | null; seq: number; scheduledPaused?: Array<{ taskId: string; runs: string[]; lost?: number }>; schedulerNotStarted?: string; scheduledLost?: Array<{ taskId: string; runId: string; reason: string }> } | null>(null);
+  const [costLedgerFailing, setCostLedgerFailing] = useState<{ failing: string | null; seq: number; scheduledPaused?: Array<{ taskId: string; runs: string[]; lost?: number }>; schedulerNotStarted?: string; scheduledLost?: Array<{ taskId: string; runId: string; reason: string }>; scheduledUnconfirmed?: Array<{ taskId: string; runId: string; since: number }> } | null>(null);
   useEffect(() => {
     let live = true;
     let newest = -1;
-    const take = (s: { failing: string | null; seq: number; scheduledPaused?: Array<{ taskId: string; runs: string[]; lost?: number }>; schedulerNotStarted?: string; scheduledLost?: Array<{ taskId: string; runId: string; reason: string }> } | null | undefined): void => {
+    const take = (s: { failing: string | null; seq: number; scheduledPaused?: Array<{ taskId: string; runs: string[]; lost?: number }>; schedulerNotStarted?: string; scheduledLost?: Array<{ taskId: string; runId: string; reason: string }>; scheduledUnconfirmed?: Array<{ taskId: string; runId: string; since: number }> } | null | undefined): void => {
       if (!live || !s || s.seq < newest) return;
       newest = s.seq;
       setCostLedgerFailing(s);
@@ -266,6 +266,11 @@ export function TasksKanban() {
       {costLedgerFailing?.scheduledLost?.map((l) => (
         <div key={l.runId} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12, color: 'var(--cth-coral)', padding: '6px 10px 0' }}>
           <span style={{ flex: 1, minWidth: 0 }}>{t('kanban.scheduledRunLost', { run: l.runId, id: l.taskId })} <bdi dir="ltr">{l.reason}</bdi></span>
+        </div>
+      ))}
+      {costLedgerFailing?.scheduledUnconfirmed?.map((u) => (
+        <div key={u.runId} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12, color: 'var(--cth-coral)', padding: '6px 10px 0' }}>
+          <span style={{ flex: 1, minWidth: 0 }}>{t('kanban.scheduledRunUnconfirmed', { id: u.taskId })}</span>
         </div>
       ))}
       {costLedgerFailing?.scheduledPaused?.map((p) => (

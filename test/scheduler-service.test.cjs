@@ -232,6 +232,15 @@ test('Given runs whose spend could not be known, when the scheduler ticks, then 
   assert.deepEqual(reports.at(-1), [{ taskId: 'daily-scan', runId: 'r-l', reason: 'attempt 1: lost' }]);
 });
 
+test('Given a run whose CLI cannot be confirmed as running or gone, when the scheduler ticks, then what the scheduler reports as unconfirmed is passed on after every tick, for the board', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const reports = [];
+  const service = V.startSchedulerService({ ...s.o, now: () => at(0, 8), onUnconfirmed: (u) => reports.push(u) });
+  await service.ready;
+  t.after(() => service.stop(0));
+  assert.deepEqual(reports.at(-1), [], 'told on every tick, so a run that is confirmed again leaves the board');
+});
+
 // A task paused by attempts whose spend could not be known stays paused (that spend can never be recorded) until the
 // operator re-saves its definition file, which only they can write: a change of its content or of its time resets the
 // count and lifts the pause, whether the app is running or closed when it is saved.

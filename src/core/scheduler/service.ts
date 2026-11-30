@@ -60,6 +60,9 @@ export interface SchedulerServiceOptions {
   onPaused?: (paused: Array<{ taskId: string; runs: string[]; lost: number }>) => void;
   /** Told after every tick which runs spent what could not be known (no cost row), for the task board. */
   onLost?: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
+  /** Told after every tick which runs left running have had a CLI that could be neither confirmed as running nor as
+   *  gone for a while (TickReport.unconfirmed), so the board can say so; an empty list once none has. */
+  onUnconfirmed?: (unconfirmed: Array<{ taskId: string; runId: string; since: number }>) => void;
   /** The private folder the runner's CLI writes its output files to (Scheduler runFilesDir). */
   runFilesDir?: string;
   /** Told why the scheduler did not start, when it is on but cannot start (core.db cannot be opened). */
@@ -161,6 +164,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
         const r = await s.tick();
         try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs, lost: p.lost }))); } catch { /* the board is told on the next tick */ }
         try { if (o.onLost && !stopped) o.onLost(lostSpendOf(store)); } catch { /* the board is told on the next tick */ }
+        try { o.onUnconfirmed?.(r.unconfirmed.map((u) => ({ taskId: u.taskId, runId: u.runId, since: u.since }))); } catch { /* the board is told on the next tick */ }
         const row = { ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused };
         // A state that lasts (a run waiting for a limit to reset, a paused task, a clock ahead) is logged when it
         // starts and when it changes, not on every tick.
