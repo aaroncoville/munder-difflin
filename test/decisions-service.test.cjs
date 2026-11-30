@@ -856,3 +856,60 @@ test('the count is said again when it changes', async (t) => {
   fs.writeFileSync(file, JSON.stringify({ tasks }));
   assert.match((await svc.pass()).errors.join('\n'), /^2 asks posted to Slack are no longer read there/);
 });
+
+// ---- a move never runs beside a pass ----
+
+test('a post in flight when the move is asked for is recorded once, carried, and not posted again from the moved hive', async (t) => {
+  const { DecisionsHost } = loadTs('src/main/decisionsHost.ts');
+  const base = tmp(t, 'md-decisions-latch-');
+  const data = tmp(t, 'md-decisions-data-');
+  const oldHive = path.join(base, 'home1', 'hive');
+  fs.mkdirSync(oldHive, { recursive: true });
+  const oldLedger = path.join(oldHive, 'tasks.json');
+  fs.writeFileSync(oldLedger, JSON.stringify({ tasks: [card()] }));
+  fs.writeFileSync(S.decisionsStatePath(data, oldHive), JSON.stringify({ version: 1, hive: S.hiveIdentity(oldHive), since: OLD, threads: {}, handled: [] }));
+  let open;
+  const latch = new Promise((r) => { open = r; });
+  const slack = fakeSlack();
+  const post = slack.post;
+  slack.post = async (...a) => { slack.inFlight = true; await latch; return post(...a); };
+  const host = new DecisionsHost({
+    settings: () => ({ decisionsEnabled: true, decisionsSlackChannel: CH, decisionsSlackUserId: AARON }),
+    ledgerPath: () => oldLedger, dataDir: () => data, readToken: async () => 'xoxb-fake', makeSlack: () => slack, intervalMs: 60_000,
+  });
+  t.after(() => { open(); return host.stop(); });
+  await host.start();
+  const end = Date.now() + 5000;
+  while (!slack.inFlight) { assert.ok(Date.now() < end); await new Promise((r) => setTimeout(r, 5)); }
+  // config:changeHome: stop the service, and only then copy and carry.
+  const stopping = host.stop();
+  const early = await Promise.race([stopping, new Promise((r) => setTimeout(() => r('waiting'), 100))]);
+  assert.equal(early, 'waiting', 'stop() waits for the post in flight');
+  open();
+  assert.equal(await stopping, true);
+  const newHive = path.join(base, 'home2', 'hive');
+  fs.cpSync(oldHive, newHive, { recursive: true });
+  S.carryDecisionsState(data, oldHive, newHive);
+  assert.equal(slack.posts.length, 1);
+  const rec = JSON.parse(fs.readFileSync(S.decisionsStatePath(data, newHive), 'utf8'));
+  assert.deepEqual(Object.keys(rec.threads), [`${CH}:${slack.posts[0].ts}`], 'the carried record holds the post');
+  const newLedger = path.join(newHive, 'tasks.json');
+  assert.deepEqual(read(newLedger)[0].humanQA[0].slack, { channel: CH, ts: slack.posts[0].ts });
+  const r = await service(newLedger, slack, { statePath: S.decisionsStatePath(data, newHive) }).pass();
+  assert.deepEqual([r.posted, r.unread, slack.posts.length], [0, 0, 1], 'nothing posted again');
+});
+
+test('a damaged or locked record blocks a move before anything is copied; a missing or foreign one does not', (t) => {
+  const data = tmp(t, 'md-decisions-data-');
+  const hiveDir = tmp(t, 'md-decisions-hive-');
+  assert.equal(S.decisionsMoveBlocker(data, hiveDir), null, 'no record');
+  const rec = S.decisionsStatePath(data, hiveDir);
+  fs.writeFileSync(rec, JSON.stringify({ version: 1, hive: S.hiveIdentity(data), since: OLD, threads: {}, handled: [] }));
+  assert.equal(S.decisionsMoveBlocker(data, hiveDir), null, "another hive's record is not carried, so it blocks nothing");
+  fs.writeFileSync(rec, '{"version":1');
+  assert.match(S.decisionsMoveBlocker(data, hiveDir), /cannot be read or is in use .*Nothing was copied/);
+  fs.writeFileSync(rec, JSON.stringify({ version: 1, hive: S.hiveIdentity(hiveDir), since: OLD, threads: {}, handled: [] }));
+  let inside;
+  S.updateDecisionsState(rec, S.hiveIdentity(hiveDir), () => { inside = S.decisionsMoveBlocker(data, hiveDir); return null; });
+  assert.match(inside, /cannot be read or is in use/);
+});

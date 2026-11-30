@@ -64,7 +64,7 @@ import { listIssues, listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import { DecisionsHost } from './decisionsHost';
 import { slackWebApi } from '../core/decisions';
-import { carryDecisionsState } from '../core/decisionsState';
+import { carryDecisionsState, decisionsMoveBlocker } from '../core/decisionsState';
 import {
   WebhookServer,
   type WebhookDispatch, type WebhookEndpointRef, type WebhookInbound, type WebhookTaskStatus
@@ -3671,6 +3671,14 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   const ensured = ensureHarnessHome(newHome);
   if (!ensured.ok) return ensured;
 
+  // The decisions service writes the hive's ledger and its record during a pass, so the move never runs beside one:
+  // no pass starts from here, and a running one must end first. If it does not end in time, or its record cannot be
+  // carried, the move is refused before anything is torn down or copied.
+  const decisionsBlocked = !(await decisionsHost.stop())
+    ? 'Slack asks are mid-pass; try again in a moment.'
+    : mode === 'move' && oldHome ? decisionsMoveBlocker(app.getPath('userData'), join(oldHome, 'hive')) : null;
+  if (decisionsBlocked) { void decisionsHost.start(); return { ok: false, error: decisionsBlocked }; }
+
   // Tear down everything bound to the OLD root before copying, so nothing writes
   // mid-copy — a live git commit into hive/.git would otherwise be copied as a
   // half-written object and corrupt the moved repo.
@@ -3682,7 +3690,6 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { hive.stopRouter(); } catch (e) { console.error('[changeHome] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[changeHome] hookServer.stop:', e); }
   try { stopSlackServer(); } catch (e) { console.error('[changeHome] slack.stop:', e); }
-  try { decisionsHost.stop(); } catch (e) { console.error('[changeHome] decisions.stop:', e); }
   try { stopWebhookServer(); } catch (e) { console.error('[changeHome] webhook.stop:', e); }
   try { memory.stop(); } catch (e) { console.error('[changeHome] memory.stop:', e); }
   try { reflector.stop(); } catch (e) { console.error('[changeHome] reflector.stop:', e); }
@@ -6301,7 +6308,6 @@ app.on('window-all-closed', () => {
 // exactly what's left to do.
 let analyticsFlushed = false;
 app.on('will-quit', (e) => {
-  decisionsHost.stop();
   try { writeRootsDryRun.flushAll(); } catch { /* best-effort */ }
   // Cost rows still queued for the ledger's lock: written now, or reported in log.jsonl.
   try { hive.flushCostLedger(); } catch (err) { console.error('[hive] flushCostLedger:', err); }
@@ -6319,6 +6325,8 @@ app.on('will-quit', (e) => {
     stopHiveCommits(),
     // A scheduled run in flight is stopped and recorded before the app exits (core/scheduler/service.ts stop), so the
     // next start neither adopts nor repeats it. Bounded inside stop().
-    scheduledRuns ? scheduledRuns.stop() : Promise.resolve()
+    scheduledRuns ? scheduledRuns.stop() : Promise.resolve(),
+    // A decisions pass in flight finishes its writes before the app exits; bounded inside stop().
+    decisionsHost.stop()
   ]).then(finish, finish);
 });

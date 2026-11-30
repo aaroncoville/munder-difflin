@@ -192,3 +192,18 @@ export function carryDecisionsState(dataDir: string, oldHiveRoot: string, newHiv
   renameSync(oldPath, `${oldPath}.moved`);
   return true;
 }
+
+/**
+ * Why the record of the hive at `hiveRoot` cannot be carried by a move right now (it cannot be read, or another
+ * writer holds its lock), or null when it can, or when there is none to carry. Checked before anything is copied.
+ */
+export function decisionsMoveBlocker(dataDir: string, hiveRoot: string): string | null {
+  const path = decisionsStatePath(dataDir, hiveRoot);
+  if (!existsSync(path)) return null;
+  try {
+    updateDecisionsState(path, hiveIdentity(hiveRoot), () => null);
+    return null;
+  } catch (e) {
+    return `The Slack decisions record cannot be read or is in use (${(e as Error).message}); fix it or wait, then try again. Nothing was copied.`;
+  }
+}

@@ -19,6 +19,8 @@ export const DECISIONS_INTERVAL_MS = 30_000;
 /** How long one ledger write waits for the lock. The service runs on the app's main thread, where a wait blocks
  *  every window, so it waits as briefly as the app's own task writes and tries again on the next pass. */
 export const DECISIONS_LEDGER_WAIT_MS = 250;
+/** How long stop() waits for a running pass before it gives up. A pass makes at most a few bounded Slack calls. */
+export const DECISIONS_STOP_BOUND_MS = 15_000;
 
 export interface DecisionsSettings {
   decisionsEnabled?: boolean;
@@ -26,7 +28,7 @@ export interface DecisionsSettings {
   decisionsSlackUserId?: string;
 }
 
-export type DecisionsHostState = 'off' | 'incomplete' | 'no-hive' | 'no-token' | 'running';
+export type DecisionsHostState = 'off' | 'incomplete' | 'no-hive' | 'no-token' | 'running' | 'busy';
 
 export interface DecisionsHostDeps {
   settings: () => DecisionsSettings;
@@ -39,18 +41,24 @@ export interface DecisionsHostDeps {
   onAnswered?: (ask: OpenAsk, answer: string) => void;
   log?: (event: Record<string, unknown>) => void;
   intervalMs?: number;
+  /** The default bound for stop(). Default DECISIONS_STOP_BOUND_MS. */
+  stopBoundMs?: number;
 }
 
 export class DecisionsHost {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private running = false;
+  /** The pass in progress, if any. */
+  private current: Promise<void> | null = null;
   private service: DecisionsService | null = null;
+
+  /** True while a pass is running. */
+  get running(): boolean { return this.current !== null; }
 
   constructor(private readonly deps: DecisionsHostDeps) {}
 
   /** (Re)starts from the current settings and keychain, and says what it is doing. */
   async start(): Promise<DecisionsHostState> {
-    this.stop();
+    if (!(await this.stop())) return this.say('busy');
     const s = this.deps.settings();
     if (s.decisionsEnabled !== true) return 'off';
     const channel = s.decisionsSlackChannel?.trim();
@@ -75,18 +83,34 @@ export class DecisionsHost {
     return this.service?.skipsThread(channel, threadTs) ?? false;
   }
 
-  stop(): void {
+  /**
+   * Stops the service: no pass starts after this is called, and the returned promise resolves once none is
+   * running. True when the service is stopped; false when a pass was still running after `boundMs`, in which case
+   * no further pass starts but the running one may still write. Anything that must not run beside a pass (moving
+   * the hive, quitting) awaits this first.
+   */
+  async stop(boundMs = this.deps.stopBoundMs ?? DECISIONS_STOP_BOUND_MS): Promise<boolean> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.service = null;
+    const current = this.current;
+    if (!current) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), boundMs); });
+    try {
+      return await Promise.race([current.then(() => true, () => true), bound]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /** One pass, unless the previous one is still running. */
+  /** One pass, unless one is already running or the service is stopped. */
   async tick(): Promise<void> {
     const service = this.service;
-    if (!service || this.running) return;
-    this.running = true;
-    try { await service.pass(); } finally { this.running = false; }
+    if (!service || this.current) return;
+    const run = (async () => { try { await service.pass(); } catch { /* a pass never throws; a stop must not hang on one */ } })();
+    this.current = run;
+    try { await run; } finally { if (this.current === run) this.current = null; }
   }
 
   private say(state: DecisionsHostState): DecisionsHostState {

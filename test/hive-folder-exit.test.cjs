@@ -92,12 +92,13 @@ function stubs(hive, events) {
     hive,
     allowQuit: false,
     clearMissionTimers: noop, clearContextTimers: noop, stopWebhookDoneObserver: noop, stopEphemeralWorkerWatcher: noop,
-    integrationBroker: { stop: noop }, hookServer: { stop: noop }, telemetry: { stop: noop }, stopSlackServer: noop,
+    integrationBroker: { stop: noop }, hookServer: { stop: noop }, telemetry: { stop: noop }, stopSlackServer: () => events.push({ what: 'slack-stop' }),
     stopWebhookServer: noop, memory: { stop: noop, palacePath: () => null }, reflector: { stop: noop }, persist: { close: noop },
     heavyLock: { agentsGone: noop }, ptyToAgent: new Map(), ptyManager: { killAll: noop }, roster: { archive: noop },
     resetConfig: noop, writeConfig: noop, bootstrapHiveServices: noop, startSlackServer: noop, reconcileWebhookServer: noop,
-    decisionsHost: { stop: () => events.push({ what: 'decisions-stop' }), start: async () => { events.push({ what: 'decisions-start' }); return 'off'; } },
+    decisionsHost: { stop: async () => { events.push({ what: 'decisions-stop' }); return true; }, start: async () => { events.push({ what: 'decisions-start' }); return 'off'; } },
     carryDecisionsState: (...args) => { events.push({ what: 'decisions-carry', args }); return true; },
+    decisionsMoveBlocker: () => null,
     app: { relaunch: () => events.push({ what: 'relaunch' }), exit: () => events.push({ what: 'exit' }), getPath: () => '/app-data' },
     console: quiet
   };
@@ -199,4 +200,54 @@ test('moving the data folder stops the decisions service first, and carries its 
   assert.ok(at('decisions-carry') > hiveCopy, 'the record is carried after the copy');
   assert.deepEqual(events[at('decisions-carry')].args, ['/app-data', path.join(oldHome, 'hive'), path.join(newHome, 'hive')]);
   assert.ok(at('decisions-carry') < at('exit'));
+});
+
+/** The move handler with a hive at oldHome, and the decisions host and record check as given. */
+async function moveWith(t, overrides) {
+  const oldHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-move-wait-old-')));
+  const newHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-move-wait-new-')));
+  t.after(async () => { await allCommitsIdle(); for (const d of [oldHome, newHome]) fs.rmSync(d, { recursive: true, force: true }); });
+  const hive = withSeatSettings(new HiveManager(() => oldHome));
+  await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: oldHome, isGod: true });
+  await hive.commitsSettled();
+  const events = [];
+  const context = {
+    ...stubs(hive, events),
+    resolve: path.resolve, join: path.join, sep: path.sep, existsSync: fs.existsSync, expandTilde: (p) => p,
+    readConfig: () => ({ harnessHome: oldHome }), ensureHarnessHome: () => ({ ok: true }),
+    cpSync: (src) => events.push({ what: 'copy', src }),
+    ...overrides(events),
+  };
+  const handlers = vm.runInNewContext(liveSource(['config:changeHome'], ['stopHiveCommits']), context);
+  return { events, move: () => handlers['config:changeHome'](null, { newHome, mode: 'move' }) };
+}
+
+test('a move waits for a decisions pass in flight to end before it tears anything down or copies', async (t) => {
+  let release;
+  const { events, move } = await moveWith(t, (events) => ({
+    decisionsHost: { stop: () => new Promise((r) => { events.push({ what: 'decisions-stop' }); release = () => { events.push({ what: 'pass-ended' }); r(true); }; }), start: async () => 'off' },
+  }));
+  const moving = move();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(events.map((e) => e.what), ['decisions-stop'], 'nothing else happens while the pass runs');
+  release();
+  await within(moving, 10000);
+  const at = (what) => events.findIndex((e) => e.what === what);
+  assert.ok(at('pass-ended') < at('slack-stop') && at('slack-stop') < at('copy'));
+});
+
+test('a move is refused, with nothing torn down or copied, when the pass does not end in time', async (t) => {
+  const { events, move } = await moveWith(t, (events) => ({
+    decisionsHost: { stop: async () => false, start: async () => { events.push({ what: 'decisions-start' }); return 'busy'; } },
+  }));
+  const r = await move();
+  assert.deepEqual([r.ok, r.error], [false, 'Slack asks are mid-pass; try again in a moment.']);
+  assert.deepEqual(events.map((e) => e.what), ['decisions-start'], 'only the service is started again');
+});
+
+test('a move is refused before anything is copied when the decisions record cannot be carried', async (t) => {
+  const { events, move } = await moveWith(t, () => ({ decisionsMoveBlocker: () => 'The Slack decisions record cannot be read' }));
+  const r = await move();
+  assert.deepEqual([r.ok, r.error], [false, 'The Slack decisions record cannot be read']);
+  assert.equal(events.some((e) => e.what === 'copy' || e.what === 'slack-stop'), false);
 });

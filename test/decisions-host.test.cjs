@@ -101,3 +101,59 @@ test('with the service off, the listener skips no thread', async (t) => {
   await h.start();
   assert.equal(h.skipsThread('C', '1.1'), false);
 });
+
+// ---- stop() waits for a pass in flight, within a bound ----
+
+/** A host whose Slack post waits on a latch the test opens. */
+function latched(t, stopBoundMs) {
+  const ledger = hiveLedger(t);
+  let open;
+  const latch = new Promise((r) => { open = r; });
+  const calls = { posts: 0, finished: 0 };
+  const h = new H.DecisionsHost({
+    settings: () => ({ decisionsEnabled: true, decisionsSlackChannel: 'C', decisionsSlackUserId: 'U' }),
+    ledgerPath: () => ledger,
+    dataDir: () => path.dirname(ledger),
+    readToken: async () => 'xoxb-fake',
+    makeSlack: () => ({
+      whoami: async () => ({ ok: true, botId: 'B1' }),
+      post: async () => { calls.posts++; await latch; calls.finished++; return { ok: true, ts: '1.1' }; },
+      reply: async () => ({ ok: true }),
+      replies: async () => ({ ok: true, messages: [] }),
+    }),
+    intervalMs: 60_000,
+    stopBoundMs,
+  });
+  t.after(() => { open(); return h.stop(); });
+  return { h, calls, open };
+}
+
+const until = async (cond) => { const end = Date.now() + 5000; while (!cond()) { assert.ok(Date.now() < end, 'timed out'); await new Promise((r) => setTimeout(r, 5)); } };
+
+test('stop() resolves only once the pass in flight has finished, and no pass starts after it', async (t) => {
+  const { h, calls, open } = latched(t, 5_000);
+  await h.start();
+  await until(() => calls.posts === 1);
+  let stopped = null;
+  const stopping = h.stop().then((v) => { stopped = v; });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(stopped, null, 'still waiting for the post in flight');
+  open();
+  await stopping;
+  assert.deepEqual([stopped, calls.finished, h.running], [true, 1, false]);
+  await h.tick();
+  assert.equal(calls.posts, 1, 'no pass after stop');
+});
+
+test('stop() gives up after its bound and says so; start() then says it is busy', async (t) => {
+  const { h, calls } = latched(t, 50);
+  await h.start();
+  await until(() => calls.posts === 1);
+  assert.equal(await h.stop(), false);
+  assert.equal(await h.start(), 'busy');
+});
+
+test('stop() with nothing running resolves at once', async (t) => {
+  const { h } = host(t, {});
+  assert.equal(await h.stop(), true);
+});
