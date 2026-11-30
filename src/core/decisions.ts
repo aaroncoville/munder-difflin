@@ -368,6 +368,29 @@ function readTasks(ledgerPath: string): unknown[] {
   return isObject(ledger) && Array.isArray(ledger.tasks) ? ledger.tasks : [];
 }
 
+/** What the first (or next) pass would do, read without posting, writing or calling Slack. */
+export interface DecisionsPreview {
+  /** The cut-off: the record's, or now when there is no record yet (the service has never run). */
+  since: string;
+  firstRun: boolean;
+  open: number;
+  wouldPost: string[];
+  carried: number;
+  older: number;
+  alreadyPosted: number;
+}
+
+export function previewDecisions(ledgerPath: string, statePath: string, now: Date, cap: number = POSTS_PER_PASS): DecisionsPreview {
+  const found = readDecisionsState(statePath);
+  const state: DecisionsState = found ?? { version: 1, since: now.toISOString(), threads: {}, handled: [] };
+  const asks = openAsks(readTasks(ledgerPath));
+  const plan = planPosts(asks, state, cap);
+  return {
+    since: state.since, firstRun: !found, open: asks.length, wouldPost: plan.post.map((a) => a.cardId),
+    carried: plan.carried.length, older: plan.older.length, alreadyPosted: asks.filter((a) => a.slack).length + plan.unrecorded.length,
+  };
+}
+
 export class DecisionsService {
   /** Recorded threads already reported as not this service's, so each is reported once a run. */
   private readonly distrusted = new Set<string>();
