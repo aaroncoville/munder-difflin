@@ -13,7 +13,8 @@
  *    (the scheduler claims only the latest slot at or before now). Ticks may overlap, so a long run never holds back
  *    another task's slot; the scheduler never starts a task one of its ticks is still running.
  * Its handle exists before anything runs, and stop() is safe at any moment: it ends ticking, waits a bounded time for
- * the ticks going on to finish their writes, and closes the store. It does not wait for, or stop, a run's CLI.
+ * runs whose CLI is about to start (recording those that do not, as stopped by quit), and closes the store. A run
+ * whose CLI has started is left running: its CLI writes its result to files, and the next start records it.
  * Definitions are read once, at start; a changed definition takes effect when the scheduler is next started.
  */
 import { readdirSync, readFileSync } from 'node:fs';
@@ -56,6 +57,8 @@ export interface SchedulerServiceOptions {
   /** Told after every tick which tasks are paused because their runs' cost rows could not be written, for the task
    *  board. */
   onPaused?: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+  /** The private folder the runner's CLI writes its output files to (Scheduler runFilesDir). */
+  runFilesDir?: string;
   /** Told why the scheduler did not start, when it is on but cannot start (core.db cannot be opened). */
   onNotStarted?: (why: string) => void;
   /** Where the service reports what it did (log rows with a `kind`). */
@@ -72,8 +75,8 @@ export interface SchedulerService {
   ready: Promise<void>;
   /** One tick now (the timer's own). Nothing, once stopped. */
   tick: () => Promise<void>;
-  /** Stops ticking, waits up to `graceMs` (SCHEDULER_STOP_GRACE_MS) for the ticks going on, then closes the store.
-   *  Safe to call at any moment, and more than once. */
+  /** Stops ticking, waits up to `graceMs` (SCHEDULER_STOP_GRACE_MS) for runs whose CLI is about to start, then
+   *  closes the store. Safe to call at any moment, and more than once. */
   stop: (graceMs?: number) => Promise<void>;
 }
 
@@ -100,8 +103,8 @@ function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: numbe
   for (const t of store.tasks()) if (!kept.has(t.def.id)) store.removeTask(t.def.id);
 }
 
-/** How long stop() waits for the ticks going on to finish their own writes before it closes the store. It never waits
- *  for a run's CLI: a run in flight when the app quits keeps running. */
+/** How long stop() waits for runs whose CLI is about to start before it closes the store. It never waits for a
+ *  run's CLI: a run whose CLI has started keeps running when the app quits. */
 export const SCHEDULER_STOP_GRACE_MS = 5000;
 
 /** Starts the scheduler when its setting is on, and returns its handle at once, before anything runs, so the caller
@@ -127,7 +130,6 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
   }
   let stopped = false;
   let timer: unknown = null;
-  const active = new Set<Promise<void>>();
   let lastLogged = '';
   let scheduler: Scheduler | null = null;
 
@@ -150,8 +152,6 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
         if (!stopped) o.log({ kind: 'scheduler-tick-failed', reason: (e as Error).message });
       }
     })();
-    active.add(p);
-    void p.finally(() => active.delete(p));
     return p;
   };
 
@@ -161,7 +161,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;
-      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable });
+      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable, runFilesDir: o.runFilesDir });
       const survivors = await scheduler.sweepQuitSurvivors();
       if (survivors.length) o.log({ kind: 'scheduler-quit-survivors-stopped', runs: survivors });
       if (stopped) return;
@@ -183,8 +183,8 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       if (stopped) return;
       stopped = true;
       if (timer !== null) (o.clearInterval ?? ((h) => clearInterval(h as NodeJS.Timeout)))(timer);
-      // Runs in flight are stopped and recorded before the store closes, so none is left "running" for the next start
-      // to adopt or run again.
+      // A run whose CLI has started is left running: the CLI writes its result to its output files, and the next start
+      // records it. A run whose CLI has not started is not started, and is recorded so before the store closes.
       const quit = scheduler ? await scheduler.stopForQuit({ waitMs: graceMs }) : [];
       if (quit.length) {
         try {
@@ -193,7 +193,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
             id: `${at.replace(/[:.]/g, '-')}-scheduled-quit-${quit[0].runId}`, to: 'god', act: 'inform', created_at: at,
             subject: `Scheduled runs stopped by quit: ${quit.map((q) => q.taskId).join(', ')}`,
             body: [
-              'The app quit while these scheduled runs were working, so their CLIs were stopped. What they spent is unknown (no cost row), and their slots are not run again.',
+              'The app quit before these scheduled runs had started their CLIs, so they were not started. Nothing was spent, and their slots are not run again.',
               ...quit.map((q) => `- task ${q.taskId}, run ${q.runId} (slot ${q.slot}), ran ${Math.round(q.ranMs / 1000)} s`),
             ].join('\n'),
           });
@@ -201,12 +201,8 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
           o.log({ kind: 'scheduler-quit-mail-failed', reason: (e as Error).message });
         }
       }
-      let late: NodeJS.Timeout | undefined;
-      await Promise.race([
-        Promise.allSettled([ready, ...active]),
-        new Promise<void>((r) => { late = setTimeout(r, graceMs); }),
-      ]);
-      clearTimeout(late);
+      // A tick still going is waiting on a CLI, or on a read that ends shortly; the writes it makes are synchronous,
+      // so the store can close between them, and anything it would still write is judged at the next start.
       store.close();
     },
   };

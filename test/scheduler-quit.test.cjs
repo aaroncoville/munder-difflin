@@ -1,8 +1,8 @@
 'use strict';
-// A normal quit while a scheduled run's CLI is working stops that run: its process group is signalled and waited for
-// (within a bound), and the run is recorded as stopped by quit. The CLI is stopped before it reports what it spent,
-// so the run gets no cost row, and it does not count toward the pause for unrecorded cost rows. Its slot is not run
-// again. God is told once per quit that stopped a run, and the status lists the run. A run cannot yet outlive the app.
+// A normal quit does not stop a scheduled run whose CLI has started: the CLI goes on, writing its result to the run's
+// output files, and the next start records the run once from them. A run whose CLI has not started when the quit
+// begins is not started: it is recorded as stopped by quit, its slot is not run again, nothing was spent, god is told
+// once per quit, and the status lists it.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,22 +14,11 @@ const { at, floor, taskDef, headlessRun, ledgerRows, mail } = require('./schedul
 
 const S = loadTs('src/core/scheduler/store.ts');
 const V = loadTs('src/core/scheduler/service.ts');
-const { schedulerStatus } = loadTs('src/core/scheduler/scheduler.ts');
+const { headlessOutputFiles } = loadTs('src/core/headlessSeat.ts');
 
 const LIMIT = { timeout: 30_000 };
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-
-/** A runner whose "CLI" is a detached sleep in a process group of its own, ending only when it is signalled. */
-function sleeper(started) {
-  return () => async (job) => {
-    const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
-    job.onProcess({ pid: child.pid, pgid: child.pid });
-    started.push({ job, pid: child.pid });
-    const { code, signal } = await new Promise((r) => child.on('exit', (c, sig) => r({ code: c, signal: sig })));
-    return { run: headlessRun(0, { ok: false, outcome: 'failed', exitCode: code, signal, totalCostUsd: null, stdout: '', error: `killed by ${signal}` }), done: false, doneReason: 'no output' };
-  };
-}
 
 function setup(t, clock) {
   const f = floor(t);
@@ -38,10 +27,12 @@ function setup(t, clock) {
   fs.writeFileSync(path.join(tasksDir, 'scan.json'), JSON.stringify(taskDef(f)));
   const timers = [];
   const started = [];
+  const runFilesDir = path.join(f.base, 'run-output');
+  fs.mkdirSync(runFilesDir, { mode: 0o700 });
   const o = {
     settings: { enabled: true }, hiveRoot: () => f.hiveRoot, tasksDir, settingsDir: path.join(f.base, 'seat-settings'),
     openStore: () => S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] }),
-    runner: sleeper(started), now: () => clock.now, log: () => {}, processTable: async () => [],
+    runner: filesCli(started, runFilesDir), runFilesDir, now: () => clock.now, log: () => {}, processTable: async () => [],
     setInterval: (fn) => { timers.push(fn); return timers.length; }, clearInterval: () => {},
   };
   t.after(() => { for (const s of started) try { process.kill(-s.pid, 'SIGKILL'); } catch { /* gone */ } });
@@ -56,33 +47,50 @@ async function until(cond, ms = 10_000) {
   }
 }
 
-/** After a quit stopped the slot's run: the process is gone, the run is recorded as stopped by quit with no cost row,
- *  god was told once, and a scheduler started again runs nothing for that slot. */
-async function stoppedByQuit(t, s, clock, pid) {
-  assert.equal(alive(pid), false, 'the CLI\'s process is gone');
-  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
-  t.after(() => store.close());
-  const [run] = store.runs();
-  assert.equal(run.state, 'failed');
-  assert.match(run.failure, /stopped by quit/);
-  assert.equal(run.costState, 'none');
-  assert.match(run.costReason, /stopped by quit before the CLI reported its cost/);
-  assert.equal(ledgerRows(s.f).filter((r) => r.run_id).length, 0, 'no cost row');
-  const status = schedulerStatus(store, { now: clock.now });
-  assert.deepEqual(status.paused, [], 'it does not count toward the pause');
-  assert.deepEqual(status.stoppedByQuit.map((r) => [r.taskId, r.runId]), [['daily-scan', run.id]]);
-  const told = mail(s.f).filter((m) => /stopped by quit/i.test(m.subject));
-  assert.equal(told.length, 1, 'god is told once');
-  assert.ok(told[0].body.includes(run.id) && told[0].body.includes('daily-scan'));
-  store.close();
+const SUCCESS = { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 's-q', total_cost_usd: 0.03, usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, modelUsage: { 'claude-sonnet-x': { costUSD: 0.03 } } };
 
-  const again = V.startSchedulerService(s.o);
-  await again.ready;
-  await again.stop(0);
-  assert.equal(s.started.length, 1, 'the slot is not run again');
+/** A runner whose "CLI" is a detached shell in a group of its own that, after `ms`, writes the run's result to its
+ *  output files and the run's output file, as the real CLI writing to its files would, and exits. */
+function filesCli(started, runFilesDir, ms = 1500) {
+  return () => async (job) => {
+    job.onLaunch(`--settings /x/launch-${job.runId}.a${job.attempt}.json `);
+    const out = headlessOutputFiles(runFilesDir, `${job.runId}.a${job.attempt}`);
+    const script = `sleep ${ms / 1000}; printf '%s\\n' "$1" > "$2"; : > "$3"; printf '# scan' > "$4"`;
+    const child = spawn('sh', ['-c', script, 'sh', JSON.stringify(SUCCESS), out.stdout, out.stderr, job.snapshot.outputFile], { detached: true, stdio: 'ignore' });
+    job.onProcess({ pid: child.pid, pgid: child.pid });
+    started.push({ job, pid: child.pid });
+    await new Promise((r) => child.on('exit', r));
+    return { run: headlessRun(0.03), done: true, doneReason: null };
+  };
 }
 
-test('Given a quit while the first tick\'s run is working, when the scheduler is stopped, then the run is stopped and recorded once, and its slot is not run again', LIMIT, async (t) => {
+/** A quit while the run's CLI works: the quit returns at once, the CLI goes on, the run stays running. Once the CLI
+ *  has finished, a scheduler started again records it once, from its output files, and starts nothing. */
+async function leftThenRecovered(t, s, service) {
+  const began = Date.now();
+  await service.stop();
+  assert.ok(Date.now() - began < 1500, 'the quit does not wait for the CLI');
+  const { pid } = s.started[0];
+  assert.equal(alive(pid), true, 'the CLI goes on after the quit');
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  assert.equal(store.runs()[0].state, 'running');
+  store.close();
+  assert.equal(mail(s.f).filter((m) => /stopped by quit/i.test(m.subject)).length, 0, 'nothing was stopped');
+  await until(() => !alive(pid));
+  const calls = [];
+  const again = V.startSchedulerService({ ...s.o, runner: () => async (job) => { calls.push(job); return { run: headlessRun(), done: true, doneReason: null }; } });
+  await again.ready;
+  await again.stop(0);
+  assert.equal(calls.length, 0, 'not started again');
+  const check = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  t.after(() => check.close());
+  const [run] = check.runs();
+  assert.equal(run.state, 'done');
+  assert.deepEqual(ledgerRows(s.f).filter((r) => r.run_id === run.id).map((r) => r.usd), [0.03], 'one cost row, from its output file');
+  assert.equal(mail(s.f).filter((m) => m.act === 'done').length, 1);
+}
+
+test('Given a quit while the first tick\'s run is working, when the scheduler is stopped, then its CLI is left running and the next start records the run once from its output files', LIMIT, async (t) => {
   const clock = { now: at(1, 7, 20) };
   const s = setup(t, clock);
   const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
@@ -90,11 +98,10 @@ test('Given a quit while the first tick\'s run is working, when the scheduler is
   store.close();
   const service = V.startSchedulerService(s.o);
   await until(() => s.started.length === 1);
-  await service.stop();
-  await stoppedByQuit(t, s, clock, s.started[0].pid);
+  await leftThenRecovered(t, s, service);
 });
 
-test('Given a quit while a later tick\'s run is working, when the scheduler is stopped, then the run is stopped and recorded once, and its slot is not run again', LIMIT, async (t) => {
+test('Given a quit while a later tick\'s run is working, when the scheduler is stopped, then its CLI is left running and the next start records the run once from its output files', LIMIT, async (t) => {
   const clock = { now: at(1, 7) };
   const s = setup(t, clock);
   const service = V.startSchedulerService(s.o);
@@ -103,30 +110,7 @@ test('Given a quit while a later tick\'s run is working, when the scheduler is s
   clock.now = at(1, 7, 20);
   void s.timers[0]();
   await until(() => s.started.length === 1);
-  await service.stop();
-  await stoppedByQuit(t, s, clock, s.started[0].pid);
-});
-
-test('Given a CLI that ignores SIGTERM, when the scheduler is stopped, then its group is killed and the run is still recorded as stopped by quit', LIMIT, async (t) => {
-  const clock = { now: at(1, 7, 20) };
-  const s = setup(t, clock);
-  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
-  store.putTask(taskDef(s.f), at(0, 6));
-  store.close();
-  const stubborn = () => async (job) => {
-    const child = spawn('sh', ['-c', 'trap "" TERM; sleep 30'], { detached: true, stdio: 'ignore' });
-    job.onProcess({ pid: child.pid, pgid: child.pid });
-    s.started.push({ job, pid: child.pid });
-    const { code, signal } = await new Promise((r) => child.on('exit', (c, sig) => r({ code: c, signal: sig })));
-    return { run: headlessRun(0, { ok: false, outcome: 'failed', exitCode: code, signal, totalCostUsd: null, stdout: '' }), done: false, doneReason: 'no output' };
-  };
-  const service = V.startSchedulerService({ ...s.o, runner: stubborn });
-  await until(() => s.started.length === 1);
-  await service.stop();
-  assert.equal(alive(s.started[0].pid), false);
-  const check = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
-  t.after(() => check.close());
-  assert.match(check.runs()[0].failure, /stopped by quit/);
+  await leftThenRecovered(t, s, service);
 });
 
 test('Given a scheduler that has begun to stop for a quit, when it ticks with a slot due, then no runner starts and the slot is left to run at the next start', LIMIT, async (t) => {
@@ -181,28 +165,32 @@ test('Given a quit that begins after a run is set going but before its runner la
   assert.equal(ledgerRows(f).filter((r) => r.run_id).length, 0);
 });
 
-test('Given a runner that prepares for 300 ms before it starts its process, when a quit begins meanwhile, then the process is stopped as soon as it is reported and the run is recorded as stopped by quit', LIMIT, async (t) => {
+test('Given a runner whose launch was allowed before a quit began but which reports its process only after, when the quit runs, then it does not wait for that run or stop its process', LIMIT, async (t) => {
   const pids = [];
   t.after(() => { for (const p of pids) try { process.kill(-p, 'SIGKILL'); } catch { /* gone */ } });
-  let entered;
-  const inRunner = new Promise((r) => { entered = r; });
+  let launched;
+  const inRunner = new Promise((r) => { launched = r; });
   const { store, s } = direct(t, async (job) => {
-    entered();
+    job.onLaunch('--settings /x/launch.json ');
+    launched();
     await new Promise((r) => setTimeout(r, 300));
     const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
     pids.push(child.pid);
     job.onProcess({ pid: child.pid, pgid: child.pid });
-    const { code, signal } = await new Promise((r) => child.on('exit', (c, sig) => r({ code: c, signal: sig })));
-    return { run: headlessRun(0, { ok: false, outcome: 'failed', exitCode: code, signal, totalCostUsd: null, stdout: '' }), done: false, doneReason: 'killed' };
+    await new Promise((r) => child.on('exit', r));
+    return { run: headlessRun(0, { ok: false, outcome: 'failed', stdout: '' }), done: false, doneReason: 'x' };
   });
-  const tick = s.tick();
+  const tick = s.tick().catch(() => {});
   await inRunner;
   const began = Date.now();
-  await s.stopForQuit({ termGraceMs: 4000, waitMs: 5000 });
-  assert.ok(Date.now() - began < 2500, 'stopped as soon as it was reported, not after the grace for SIGTERM');
+  const stopped = await s.stopForQuit({ waitMs: 5000 });
+  assert.ok(Date.now() - began < 200, 'a launched run is not waited for');
+  assert.deepEqual(stopped, []);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(alive(pids[0]), true, 'its process was not stopped');
+  assert.equal(store.runs()[0].state, 'running');
+  process.kill(-pids[0], 'SIGKILL');
   await tick;
-  assert.equal(alive(pids[0]), false, 'the late process is gone');
-  assert.match(store.runs()[0].failure, /stopped by quit/);
 });
 
 test('Given a runner that never reports a process, when the quit\'s bound runs out, then the run is recorded as stopped by quit anyway and the next start runs nothing for its slot', LIMIT, async (t) => {
