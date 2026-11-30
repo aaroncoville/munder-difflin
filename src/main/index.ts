@@ -64,6 +64,7 @@ import { listIssues, listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import { DecisionsHost } from './decisionsHost';
 import { slackWebApi } from '../core/decisions';
+import { carryDecisionsState, decisionsMoveBlocker } from '../core/decisionsState';
 import {
   WebhookServer,
   type WebhookDispatch, type WebhookEndpointRef, type WebhookInbound, type WebhookTaskStatus
@@ -1628,7 +1629,7 @@ let slackServer: SlackWebhookServer | null = null;
 const decisionsHost = new DecisionsHost({
   settings: () => readConfig(),
   ledgerPath: () => { const root = hive.root(); return root ? join(root, 'tasks.json') : null; },
-  statePath: () => join(app.getPath('userData'), 'decisions-state.json'),
+  dataDir: () => app.getPath('userData'),
   makeSlack: (token) => slackWebApi(token),
   log: (event) => { if (hive.root()) hive.appendLog(event); },
   onAnswered: (ask, answer) => {
@@ -3670,6 +3671,14 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   const ensured = ensureHarnessHome(newHome);
   if (!ensured.ok) return ensured;
 
+  // The decisions service writes the hive's ledger and its record during a pass, so the move never runs beside one:
+  // no pass starts from here, and a running one must end first. If it does not end in time, or its record cannot be
+  // carried, the move is refused before anything is torn down or copied.
+  const decisionsBlocked = !(await decisionsHost.stop())
+    ? 'Slack asks are mid-pass; try again in a moment.'
+    : mode === 'move' && oldHome ? decisionsMoveBlocker(app.getPath('userData'), join(oldHome, 'hive')) : null;
+  if (decisionsBlocked) { void decisionsHost.start(); return { ok: false, error: decisionsBlocked }; }
+
   // Tear down everything bound to the OLD root before copying, so nothing writes
   // mid-copy — a live git commit into hive/.git would otherwise be copied as a
   // half-written object and corrupt the moved repo.
@@ -3703,6 +3712,8 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
       }
       // The hive's history lives in the app data folder, keyed by the hive's path; the new path needs a copy of it.
       if (existsSync(join(newHome, 'hive'))) hive.carryGitDirTo(join(newHome, 'hive'));
+      // So is the decisions service's record: asks it posted from the old hive stay its own at the new path.
+      if (existsSync(join(newHome, 'hive'))) carryDecisionsState(app.getPath('userData'), join(oldHome, 'hive'), join(newHome, 'hive'));
     } catch (e) {
       // Copy failed: recover IN PLACE against the unchanged old home (config never
       // repointed) so the user loses nothing, and surface the error — no relaunch.
@@ -3710,6 +3721,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
       bootstrapHiveServices();
       const cfg = readConfig();
       if (cfg.slackEnabled && cfg.slackSigningSecret) void startSlackServer();
+      void decisionsHost.start();
       reconcileWebhookServer();
       return { ok: false, error: `Could not copy data: ${e instanceof Error ? e.message : String(e)}` };
     }
@@ -6296,7 +6308,6 @@ app.on('window-all-closed', () => {
 // exactly what's left to do.
 let analyticsFlushed = false;
 app.on('will-quit', (e) => {
-  decisionsHost.stop();
   try { writeRootsDryRun.flushAll(); } catch { /* best-effort */ }
   // Cost rows still queued for the ledger's lock: written now, or reported in log.jsonl.
   try { hive.flushCostLedger(); } catch (err) { console.error('[hive] flushCostLedger:', err); }
@@ -6314,6 +6325,8 @@ app.on('will-quit', (e) => {
     stopHiveCommits(),
     // A scheduled run in flight is stopped and recorded before the app exits (core/scheduler/service.ts stop), so the
     // next start neither adopts nor repeats it. Bounded inside stop().
-    scheduledRuns ? scheduledRuns.stop() : Promise.resolve()
+    scheduledRuns ? scheduledRuns.stop() : Promise.resolve(),
+    // A decisions pass in flight finishes its writes before the app exits; bounded inside stop().
+    decisionsHost.stop()
   ]).then(finish, finish);
 });

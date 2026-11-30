@@ -12,6 +12,8 @@ const { spawn } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 
 const D = loadTs('src/core/decisions.ts');
+const S = loadTs('src/core/decisionsState.ts');
+const HIVE = (file) => S.hiveIdentity(path.dirname(file));
 
 const AARON = 'U0OPERATOR';
 const CH = 'C0DECIDE';
@@ -23,7 +25,7 @@ function ledger(t, tasks) {
   const file = path.join(dir, 'tasks.json');
   fs.writeFileSync(file, JSON.stringify({ tasks }, null, 2));
   // The service's record, switched on long ago, so the cut-off posts every ask these tests make.
-  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, threads: {}, handled: [] }));
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: OLD, threads: {}, handled: [] }));
   return file;
 }
 const OLD = '2000-01-01T00:00:00.000Z';
@@ -298,7 +300,7 @@ test('the Slack Web API client sends the bot token and the thread, and a call th
 async function recorded(t, slack, root, { extraCards = [], inRecord = true } = {}) {
   const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: 'x', slack }] }), ...extraCards]);
   if (inRecord) {
-    fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, handled: [],
+    fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: OLD, handled: [],
       threads: { [`${slack.channel}:${slack.ts}`]: { cardId: 'c1', index: 0, q: Q, askedAt: 'x', ...slack } } }));
   }
   const ws = fakeSlack();
@@ -315,7 +317,10 @@ test('a thread the record does not hold is not read, not posted again, and repor
   assert.deepEqual([first.answered, first.errors.length], [0, 1]);
   assert.deepEqual((await svc.pass()).errors, [], 'reported once');
   assert.equal(read(file)[0].humanQA[0].a, undefined);
-  assert.deepEqual([ws.posts.length, ws.answers.length, ws.fetched], [0, 0, 0], 'not posted again, and the thread is not read');
+  assert.equal(ws.posts.length, 0, 'not posted again');
+  // Its first message is this bot's post for the card, so the thread is told, once, that replies are not read.
+  assert.deepEqual(ws.answers.map((a) => a.text), ['Replies here are no longer read; answer on the board.']);
+  assert.equal(ws.fetched, 1, 'read once, for its first message only');
 });
 
 test('a thread whose first message is not this bot\'s post for this card is not read', async (t) => {
@@ -497,7 +502,7 @@ test('the listener skips nothing the record does not hold, nor a recorded thread
 
 // ---- go-live: a cut-off, a cap, and a record that survives restarts ----
 
-test('switched on for the first time, the service posts only asks asked from then on, or opted in by their card', async (t) => {
+test('switched on for the first time, the service posts only asks asked from then on; a postToSlack card field is ignored', async (t) => {
   const file = ledger(t, [
     { id: 'old', title: 'Old', humanQA: [{ q: 'Old?', askedAt: '2026-11-01T00:00:00.000Z' }] },
     { id: 'undated', title: 'Undated', humanQA: [{ q: 'When?' }] },
@@ -508,12 +513,31 @@ test('switched on for the first time, the service posts only asks asked from the
   const slack = fakeSlack();
   const r = await service(file, slack).pass();
   assert.equal(record(file).since, '2026-11-30T12:00:00.000Z', 'the first pass records when the service was switched on');
-  assert.deepEqual([r.posted, r.older, r.carried], [2, 2, 0]);
-  assert.deepEqual(slack.posts.map((p) => /\(`(\w+)`\)/.exec(p.text)[1]), ['optin', 'new']);
+  assert.deepEqual([r.posted, r.older, r.carried], [1, 3, 0]);
+  assert.deepEqual(slack.posts.map((p) => /\(`(\w+)`\)/.exec(p.text)[1]), ['new']);
+  assert.equal(r.errors.filter((e) => /"postToSlack" on card optin is ignored/.test(e)).length, 1);
   // A later restart keeps the first cut-off.
   const later = service(file, fakeSlack(), { now: () => new Date('2026-12-05T00:00:00.000Z') });
   await later.pass();
   assert.equal(record(file).since, '2026-11-30T12:00:00.000Z');
+});
+
+test('a card opted in in the record has its older asks posted; a seat writing the card cannot opt it in', async (t) => {
+  const file = ledger(t, [{ id: 'old', title: 'Old', humanQA: [{ q: 'Old?', askedAt: '2026-11-01T00:00:00.000Z' }] }]);
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  const slack = fakeSlack();
+  const svc = service(file, slack);
+  // What a seat can do: write tasks.json.
+  const tasks = read(file);
+  fs.writeFileSync(file, JSON.stringify({ tasks: [{ ...tasks[0], postToSlack: true, decisionsOptIn: true }] }));
+  const seat = await svc.pass();
+  assert.deepEqual([seat.posted, seat.older], [0, 1]);
+  assert.equal(seat.errors.length, 1, 'the ignored field is reported');
+  assert.deepEqual((await svc.pass()).errors, [], 'once');
+  // What `hive decisions post old` does: write the record, while the service runs.
+  fs.writeFileSync(stateOf(file), JSON.stringify({ ...record(file), optIn: ['old'] }));
+  assert.equal((await svc.pass()).posted, 1);
+  assert.deepEqual(record(file).optIn, ['old'], 'the service\'s own write keeps the opt-in');
 });
 
 test('one pass posts at most five asks; the rest go out on later passes', async (t) => {
@@ -600,8 +624,292 @@ test('a per-pass cap above five is held at five; a smaller one is kept', async (
   const file = ledger(t, asks);
   const slack = fakeSlack();
   assert.equal((await service(file, slack, { postsPerPass: 6 }).pass()).posted, 5);
-  const state = { version: 1, since: OLD, threads: {}, handled: [] };
+  const state = { version: 1, hive: HIVE(file), since: OLD, threads: {}, handled: [] };
   const open = D.openAsks(asks);
   assert.equal(D.planPosts(open, state, 50).post.length, 5);
   assert.equal(D.planPosts(open, state, 2).post.length, 2);
+});
+
+// ---- a lost record never lets an ask be posted twice ----
+
+const marker = (file) => path.join(path.dirname(file), 'decisions-activated.json');
+
+test('the hive is marked as posted to before the first post', async (t) => {
+  const file = ledger(t, [card()]);
+  assert.equal(fs.existsSync(marker(file)), false);
+  await service(file, fakeSlack()).pass();
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker(file), 'utf8')), { since: OLD });
+});
+
+test('with the record lost between a post and its ledger write, an opted-in ask is not posted again; newer asks still are', async (t) => {
+  const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: '2026-11-01T00:00:00.000Z' }] })]);
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
+  const slack = fakeSlack();
+  // The post is recorded, then the ledger write fails: the entry names no thread.
+  await service(file, slack, { ledger: { link: () => { throw Object.assign(new Error('refused'), { code: 'EPERM' }); } } }).pass();
+  assert.equal(slack.posts.length, 1);
+  assert.equal(read(file)[0].humanQA[0].slack, undefined);
+  fs.rmSync(stateOf(file));
+  const svc = service(file, slack);
+  const r = await svc.pass();
+  assert.equal(slack.posts.length, 1, 'not posted again');
+  assert.equal(r.errors.filter((e) => /record was missing/.test(e)).length, 1);
+  assert.deepEqual([record(file).since, record(file).lostAt], ['2026-11-30T12:00:00.000Z', '2026-11-30T12:00:00.000Z']);
+  assert.deepEqual((await svc.pass()).errors, [], 'reported once');
+  // Opting the card in again does not let its older ask through.
+  fs.writeFileSync(stateOf(file), JSON.stringify({ ...record(file), optIn: ['c1'] }));
+  assert.equal((await svc.pass()).posted, 0);
+  assert.equal(slack.posts.length, 1);
+  const tasks = read(file);
+  tasks.push({ id: 'c9', title: 'New', humanQA: [{ q: 'New?', askedAt: '2026-11-30T12:00:00.000Z' }] });
+  fs.writeFileSync(file, JSON.stringify({ tasks }));
+  assert.equal((await svc.pass()).posted, 1, 'an ask asked from the new cut-off on is posted');
+});
+
+test('an entry naming a thread also shows the service ran here, without the marker', async (t) => {
+  const file = ledger(t, [card(), { id: 'c2', humanQA: [{ q: 'z', a: 'done', slack: { channel: CH, ts: '9.9' } }] }]);
+  fs.rmSync(stateOf(file));
+  const slack = fakeSlack();
+  const r = await service(file, slack).pass();
+  assert.deepEqual([r.posted, slack.posts.length], [0, 0]);
+  assert.equal(typeof record(file).lostAt, 'string');
+});
+
+test('when the marker cannot be written, nothing is posted', { skip: process.getuid?.() === 0 ? 'root ignores the folder mode' : false }, async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  // The record lives in the app's data folder, not the hive: only the hive is read-only here.
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-data-'));
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }));
+  fs.copyFileSync(stateOf(file), path.join(data, 'decisions-state.json'));
+  fs.chmodSync(path.dirname(file), 0o555);
+  let r;
+  try { r = await service(file, slack, { statePath: path.join(data, 'decisions-state.json') }).pass(); } finally { fs.chmodSync(path.dirname(file), 0o755); }
+  assert.equal(slack.posts.length, 0);
+  assert.match(r.errors.join('\n'), /activation marker could not be written/);
+});
+
+test('an opt-in written while a pass is posting is kept when the service records its post', async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  const post = slack.post;
+  slack.post = async (...a) => {
+    // `hive decisions post other` lands between the service's read of the record and its write.
+    fs.writeFileSync(stateOf(file), JSON.stringify({ ...record(file), optIn: ['other'] }));
+    return post(...a);
+  };
+  assert.equal((await service(file, slack).pass()).posted, 1);
+  assert.deepEqual(record(file).optIn, ['other']);
+  assert.equal(Object.keys(record(file).threads).length, 1);
+});
+
+// ---- one record per hive ----
+
+/** A hive folder holding twelve open asks, all asked long before now, and nothing else. */
+function oldHive(t, root) {
+  fs.mkdirSync(root, { recursive: true });
+  const asks = Array.from({ length: 12 }, (_, i) => ({ id: `o${i}`, title: `O${i}`, humanQA: [{ q: `Old ${i}?`, askedAt: '2026-11-01T00:00:00.000Z' }] }));
+  fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: asks }));
+  return path.join(root, 'tasks.json');
+}
+
+function tmp(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), name));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('two hives sharing a data folder each get their own record: a second hive posts none of its old asks', async (t) => {
+  const data = tmp(t, 'md-decisions-data-');
+  const base = tmp(t, 'md-decisions-hives-');
+  const a = ledger(t, [card()]);
+  const recA = S.decisionsStatePath(data, path.dirname(a));
+  // Hive A has run for a long time: its cut-off is old.
+  fs.writeFileSync(recA, JSON.stringify({ version: 1, hive: HIVE(a), since: OLD, threads: {}, handled: [] }));
+  assert.equal((await service(a, fakeSlack(), { statePath: recA }).pass()).posted, 1);
+  const b = oldHive(t, path.join(base, 'b'));
+  const recB = S.decisionsStatePath(data, path.dirname(b));
+  assert.notEqual(recB, recA);
+  const slack = fakeSlack();
+  const r = await service(b, slack, { statePath: recB }).pass();
+  assert.deepEqual([r.posted, r.older, slack.posts.length], [0, 12, 0]);
+  assert.equal(JSON.parse(fs.readFileSync(recB, 'utf8')).since, '2026-11-30T12:00:00.000Z');
+});
+
+test('a record copied from another hive is never used: the hive starts as on a first run', async (t) => {
+  const a = ledger(t, [card()]);
+  const b = oldHive(t, path.join(tmp(t, 'md-decisions-hives-'), 'b'));
+  const recB = path.join(path.dirname(b), 'record.json');
+  fs.writeFileSync(recB, JSON.stringify({ version: 1, hive: HIVE(a), since: OLD, threads: { [`${CH}:50.1`]: { cardId: 'o0', index: 0, q: 'Old 0?', askedAt: '2026-11-01T00:00:00.000Z', channel: CH, ts: '50.1' } }, handled: [], optIn: ['o1'] }));
+  const svc = service(b, fakeSlack(), { statePath: recB });
+  assert.equal(svc.skipsThread(CH, '50.1'), false, 'the copied thread map is not believed');
+  const r = await svc.pass();
+  assert.deepEqual([r.posted, r.older], [0, 12], 'neither the copied cut-off nor the copied opt-in is used');
+  const now = JSON.parse(fs.readFileSync(recB, 'utf8'));
+  assert.deepEqual([now.hive.path, now.since, now.optIn], [HIVE(b).path, '2026-11-30T12:00:00.000Z', undefined]);
+});
+
+test('a hive folder moved away and replaced by a new one at the same path does not inherit the old record', async (t) => {
+  const base = tmp(t, 'md-decisions-hives-');
+  const data = tmp(t, 'md-decisions-data-');
+  const root = path.join(base, 'hive');
+  const first = oldHive(t, root);
+  const rec = S.decisionsStatePath(data, root);
+  fs.writeFileSync(rec, JSON.stringify({ version: 1, hive: HIVE(first), since: OLD, threads: {}, handled: [] }));
+  fs.renameSync(root, path.join(base, 'hive-old'));
+  const fresh = oldHive(t, root);
+  assert.equal(S.decisionsStatePath(data, root), rec, 'same path, same file name');
+  const slack = fakeSlack();
+  const r = await service(fresh, slack, { statePath: rec }).pass();
+  assert.deepEqual([r.posted, slack.posts.length], [0, 0]);
+  assert.equal(JSON.parse(fs.readFileSync(rec, 'utf8')).hive.ino, HIVE(fresh).ino);
+});
+
+test('a hive folder moved to a new path, its record copied after it, is a new hive there', async (t) => {
+  const base = tmp(t, 'md-decisions-hives-');
+  const data = tmp(t, 'md-decisions-data-');
+  const first = oldHive(t, path.join(base, 'here'));
+  const was = HIVE(first);
+  const recHere = S.decisionsStatePath(data, path.join(base, 'here'));
+  fs.writeFileSync(recHere, JSON.stringify({ version: 1, hive: was, since: OLD, threads: {}, handled: [] }));
+  fs.renameSync(path.join(base, 'here'), path.join(base, 'there'));
+  const moved = path.join(base, 'there', 'tasks.json');
+  assert.equal(HIVE(moved).ino, was.ino, 'a rename keeps the folder');
+  const rec = S.decisionsStatePath(data, path.join(base, 'there'));
+  fs.copyFileSync(recHere, rec);
+  assert.equal((await service(moved, fakeSlack(), { statePath: rec }).pass()).posted, 0);
+});
+
+// ---- the app's own move of its home carries the record; nothing else rebinds one ----
+
+/** A hive at `root` with one ask posted to thread 50.1, and its record in `data` vouching for that thread. */
+function postedHive(root, data) {
+  fs.mkdirSync(root, { recursive: true });
+  const file = path.join(root, 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify({ tasks: [card({ humanQA: [{ q: Q, askedAt: 'x', slack: { channel: CH, ts: '50.1' } }] })] }));
+  fs.writeFileSync(path.join(root, 'decisions-activated.json'), '{}');
+  fs.writeFileSync(S.decisionsStatePath(data, root), JSON.stringify({ version: 1, hive: S.hiveIdentity(root), since: OLD, handled: [], optIn: ['c1'],
+    threads: { [`${CH}:50.1`]: { cardId: 'c1', index: 0, q: Q, askedAt: 'x', channel: CH, ts: '50.1' } } }));
+  return file;
+}
+const workspaceWith50 = () => { const ws = fakeSlack(); ws.threads.set('50.1', [{ ts: '50.1', ...OURS }]); ws.say('50.1', AARON, '1'); return ws; };
+
+test('after the app moves its home, a posted ask is still the service\'s: skipped by the listener, and its reply read', async (t) => {
+  const base = tmp(t, 'md-decisions-move-');
+  const data = tmp(t, 'md-decisions-data-');
+  const oldHive = path.join(base, 'home1', 'hive');
+  postedHive(oldHive, data);
+  const oldRecord = S.decisionsStatePath(data, oldHive);
+  // What config:changeHome does: copy the hive, then carry the record.
+  fs.cpSync(oldHive, path.join(base, 'home2', 'hive'), { recursive: true });
+  const newHive = path.join(base, 'home2', 'hive');
+  assert.equal(S.carryDecisionsState(data, oldHive, newHive), true);
+  const rec = JSON.parse(fs.readFileSync(S.decisionsStatePath(data, newHive), 'utf8'));
+  assert.deepEqual([rec.hive, rec.since, rec.optIn, Object.keys(rec.threads)], [S.hiveIdentity(newHive), OLD, ['c1'], [`${CH}:50.1`]]);
+  assert.equal(fs.existsSync(oldRecord), false);
+  assert.equal(fs.existsSync(`${oldRecord}.moved`), true, 'the old record is set aside, not deleted');
+  const file = path.join(newHive, 'tasks.json');
+  const svc = service(file, workspaceWith50(), { statePath: S.decisionsStatePath(data, newHive) });
+  assert.equal(svc.skipsThread(CH, '50.1'), true);
+  assert.equal((await svc.pass()).answered, 1);
+  assert.equal(read(file)[0].humanQA[0].a, '1. SQLite');
+});
+
+test('a record copied by hand next to a moved hive is still ignored, and the ask is not silently lost', async (t) => {
+  const base = tmp(t, 'md-decisions-move-');
+  const data = tmp(t, 'md-decisions-data-');
+  const oldHive = path.join(base, 'home1', 'hive');
+  postedHive(oldHive, data);
+  const newHive = path.join(base, 'home2', 'hive');
+  fs.cpSync(oldHive, newHive, { recursive: true });
+  fs.copyFileSync(S.decisionsStatePath(data, oldHive), S.decisionsStatePath(data, newHive));
+  const file = path.join(newHive, 'tasks.json');
+  const ws = workspaceWith50();
+  const svc = service(file, ws, { statePath: S.decisionsStatePath(data, newHive) });
+  assert.equal(svc.skipsThread(CH, '50.1'), false);
+  const r = await svc.pass();
+  assert.deepEqual([r.answered, r.unread], [0, 1]);
+  assert.equal(read(file)[0].humanQA[0].a, undefined);
+  assert.match(r.errors.join('\n'), /1 ask posted to Slack is no longer read there; answer it on the board \(c1\)/);
+  assert.deepEqual(ws.answers.map((a) => a.text), ['Replies here are no longer read; answer on the board.']);
+  await svc.pass();
+  await service(file, ws, { statePath: S.decisionsStatePath(data, newHive) }).pass();
+  assert.equal(ws.answers.length, 1, 'each thread is told once, across restarts too');
+});
+
+test('a thread named by a hand-written field is counted but never posted to', async (t) => {
+  const { ws, svc } = await recorded(t, { channel: CH, ts: '50.1' }, { user: 'U0SOMEONE', text: 'chatter' }, { inRecord: false });
+  const r = await svc.pass();
+  assert.equal(r.unread, 1);
+  assert.equal(ws.answers.length, 0);
+  assert.equal(ws.fetched, 1);
+  await svc.pass();
+  assert.equal(ws.fetched, 1, 'not read again');
+});
+
+test('the count is said again when it changes', async (t) => {
+  const { file, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS, { inRecord: false });
+  assert.equal((await svc.pass()).errors.length, 1);
+  assert.equal((await svc.pass()).errors.length, 0);
+  const tasks = read(file);
+  tasks.push({ id: 'c2', title: 'Two', humanQA: [{ q: 'Two?', askedAt: 'y', slack: { channel: CH, ts: '60.1' } }] });
+  fs.writeFileSync(file, JSON.stringify({ tasks }));
+  assert.match((await svc.pass()).errors.join('\n'), /^2 asks posted to Slack are no longer read there/);
+});
+
+// ---- a move never runs beside a pass ----
+
+test('a post in flight when the move is asked for is recorded once, carried, and not posted again from the moved hive', async (t) => {
+  const { DecisionsHost } = loadTs('src/main/decisionsHost.ts');
+  const base = tmp(t, 'md-decisions-latch-');
+  const data = tmp(t, 'md-decisions-data-');
+  const oldHive = path.join(base, 'home1', 'hive');
+  fs.mkdirSync(oldHive, { recursive: true });
+  const oldLedger = path.join(oldHive, 'tasks.json');
+  fs.writeFileSync(oldLedger, JSON.stringify({ tasks: [card()] }));
+  fs.writeFileSync(S.decisionsStatePath(data, oldHive), JSON.stringify({ version: 1, hive: S.hiveIdentity(oldHive), since: OLD, threads: {}, handled: [] }));
+  let open;
+  const latch = new Promise((r) => { open = r; });
+  const slack = fakeSlack();
+  const post = slack.post;
+  slack.post = async (...a) => { slack.inFlight = true; await latch; return post(...a); };
+  const host = new DecisionsHost({
+    settings: () => ({ decisionsEnabled: true, decisionsSlackChannel: CH, decisionsSlackUserId: AARON }),
+    ledgerPath: () => oldLedger, dataDir: () => data, readToken: async () => 'xoxb-fake', makeSlack: () => slack, intervalMs: 60_000,
+  });
+  t.after(() => { open(); return host.stop(); });
+  await host.start();
+  const end = Date.now() + 5000;
+  while (!slack.inFlight) { assert.ok(Date.now() < end); await new Promise((r) => setTimeout(r, 5)); }
+  // config:changeHome: stop the service, and only then copy and carry.
+  const stopping = host.stop();
+  const early = await Promise.race([stopping, new Promise((r) => setTimeout(() => r('waiting'), 100))]);
+  assert.equal(early, 'waiting', 'stop() waits for the post in flight');
+  open();
+  assert.equal(await stopping, true);
+  const newHive = path.join(base, 'home2', 'hive');
+  fs.cpSync(oldHive, newHive, { recursive: true });
+  S.carryDecisionsState(data, oldHive, newHive);
+  assert.equal(slack.posts.length, 1);
+  const rec = JSON.parse(fs.readFileSync(S.decisionsStatePath(data, newHive), 'utf8'));
+  assert.deepEqual(Object.keys(rec.threads), [`${CH}:${slack.posts[0].ts}`], 'the carried record holds the post');
+  const newLedger = path.join(newHive, 'tasks.json');
+  assert.deepEqual(read(newLedger)[0].humanQA[0].slack, { channel: CH, ts: slack.posts[0].ts });
+  const r = await service(newLedger, slack, { statePath: S.decisionsStatePath(data, newHive) }).pass();
+  assert.deepEqual([r.posted, r.unread, slack.posts.length], [0, 0, 1], 'nothing posted again');
+});
+
+test('a damaged or locked record blocks a move before anything is copied; a missing or foreign one does not', (t) => {
+  const data = tmp(t, 'md-decisions-data-');
+  const hiveDir = tmp(t, 'md-decisions-hive-');
+  assert.equal(S.decisionsMoveBlocker(data, hiveDir), null, 'no record');
+  const rec = S.decisionsStatePath(data, hiveDir);
+  fs.writeFileSync(rec, JSON.stringify({ version: 1, hive: S.hiveIdentity(data), since: OLD, threads: {}, handled: [] }));
+  assert.equal(S.decisionsMoveBlocker(data, hiveDir), null, "another hive's record is not carried, so it blocks nothing");
+  fs.writeFileSync(rec, '{"version":1');
+  assert.match(S.decisionsMoveBlocker(data, hiveDir), /cannot be read or is in use .*Nothing was copied/);
+  fs.writeFileSync(rec, JSON.stringify({ version: 1, hive: S.hiveIdentity(hiveDir), since: OLD, threads: {}, handled: [] }));
+  let inside;
+  S.updateDecisionsState(rec, S.hiveIdentity(hiveDir), () => { inside = S.decisionsMoveBlocker(data, hiveDir); return null; });
+  assert.match(inside, /cannot be read or is in use/);
 });
