@@ -27,7 +27,7 @@ import { dirname, join } from 'node:path';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { updateTaskLedgerFile, type TaskLedgerFileOptions } from './taskLedgerFile';
-import { openDecisionsState, readDecisionsState, writeDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
+import { freshDecisionsState, openDecisionsState, readDecisionsState, writeDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
 
 /** Where an ask was posted. */
 export interface DecisionThread {
@@ -422,7 +422,11 @@ export interface DecisionsPreview {
   /** The cut-off: the record's, or now when there is no record yet (the service has never run). */
   since: string;
   firstRun: boolean;
+  /** No record, although the service has posted in this hive before: it will start with no ask older than now. */
+  lostRecord: boolean;
   open: number;
+  /** Open asks on a card whose id another card shares: never posted or read. */
+  duplicateId: number;
   wouldPost: string[];
   carried: number;
   older: number;
@@ -431,11 +435,15 @@ export interface DecisionsPreview {
 
 export function previewDecisions(ledgerPath: string, statePath: string, now: Date, cap: number = POSTS_PER_PASS): DecisionsPreview {
   const found = readDecisionsState(statePath);
-  const state: DecisionsState = found ?? { version: 1, since: now.toISOString(), threads: {}, handled: [] };
-  const asks = openAsks(readTasks(ledgerPath));
+  const tasks = readTasks(ledgerPath);
+  const lostRecord = !found && postedBefore(ledgerPath, tasks);
+  const state: DecisionsState = found ?? freshDecisionsState(now, lostRecord);
+  const all = openAsks(tasks);
+  const duplicates = duplicateCardIds(tasks);
+  const asks = all.filter((a) => !duplicates.has(a.cardId));
   const plan = planPosts(asks, state, cap);
   return {
-    since: state.since, firstRun: !found, open: asks.length, wouldPost: plan.post.map((a) => a.cardId),
+    since: state.since, firstRun: !found && !lostRecord, lostRecord, open: all.length, duplicateId: all.length - asks.length, wouldPost: plan.post.map((a) => a.cardId),
     carried: plan.carried.length, older: plan.older.length, alreadyPosted: asks.filter((a) => a.slack).length + plan.unrecorded.length,
   };
 }

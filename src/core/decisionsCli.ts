@@ -73,8 +73,10 @@ export async function runDecisionsCli(argv: string[], env: Record<string, string
     io.stdout([
       p.firstRun
         ? `cut-off: none yet (the service has not run); it will be the time of its first pass, so asks asked before then are not posted`
-        : `cut-off: ${p.since} (from ${statePath})`,
-      `open asks: ${p.open}; already posted: ${p.alreadyPosted}; asked before the cut-off, never posted: ${p.older}`,
+        : p.lostRecord
+          ? `cut-off: none, and the record is missing although this hive was posted to before; the next pass starts a new one and posts no ask asked before it, opted in or not`
+          : `cut-off: ${p.since} (from ${statePath})`,
+      `open asks: ${p.open}; already posted: ${p.alreadyPosted}; asked before the cut-off, never posted: ${p.older}; on a card id another card shares, never posted: ${p.duplicateId}`,
       `the next pass would post ${p.wouldPost.length} (at most ${POSTS_PER_PASS} a pass)${p.wouldPost.length ? `: ${p.wouldPost.join(', ')}` : ''}`,
       `left for later passes: ${p.carried}`,
     ].join('\n') + '\n');

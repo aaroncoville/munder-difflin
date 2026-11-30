@@ -39,7 +39,7 @@ test('with a record, it prints the cut-off, what the next pass posts, and what w
   assert.equal(r.code, 0);
   assert.equal(r.out, [
     `cut-off: 2026-11-30T00:00:00.000Z (from ${state})`,
-    'open asks: 9; already posted: 1; asked before the cut-off, never posted: 1',
+    'open asks: 9; already posted: 1; asked before the cut-off, never posted: 1; on a card id another card shares, never posted: 0',
     'the next pass would post 5 (at most 5 a pass): new0, new1, new2, new3, new4',
     'left for later passes: 2',
     '',
@@ -49,10 +49,13 @@ test('with a record, it prints the cut-off, what the next pass posts, and what w
 
 test('before the service has ever run, it says so and creates no record', async (t) => {
   const { dir, state } = hive(t);
+  // A hive where nothing was ever posted: no entry names a thread.
+  const ledgerFile = path.join(dir, 'tasks.json');
+  fs.writeFileSync(ledgerFile, JSON.stringify({ tasks: JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).tasks.filter((c) => c.id !== 'posted') }));
   const r = await run(['--hive', dir, 'decisions', 'preview', '--state', state], { now: () => new Date('2026-12-01T00:00:00.000Z') });
   assert.match(r.out, /^cut-off: none yet \(the service has not run\)/);
   assert.match(r.out, /the next pass would post 0 /);
-  assert.match(r.out, /never posted: 8/);
+  assert.match(r.out, /asked before the cut-off, never posted: 8;/);
   assert.equal(fs.existsSync(state), false);
 });
 
@@ -88,4 +91,21 @@ test('usage errors, an unreadable record, and which command lines are decisions 
   assert.equal(C.isDecisionsCommand(['--hive', '/h', 'decisions']), true);
   assert.equal(C.isDecisionsCommand(['--hive', 'decisions', 'tasks', 'open']), false);
   assert.equal(C.isDecisionsCommand(['tasks', 'open']), false);
+});
+
+test('asks on a shared card id are left out and counted, and a lost record is said so', async (t) => {
+  const { dir, state } = hive(t);
+  const ledgerFile = path.join(dir, 'tasks.json');
+  const tasks = JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).tasks;
+  tasks.push({ ...tasks[2], title: 'Twin' });
+  fs.writeFileSync(ledgerFile, JSON.stringify({ tasks }));
+  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  const r = await run(['--hive', dir, 'decisions', 'preview', '--state', state]);
+  assert.match(r.out, /on a card id another card shares, never posted: 2\n/);
+  assert.match(r.out, /would post 5 \(at most 5 a pass\): new1, new2, new3, new4, new5\n/);
+  fs.rmSync(state);
+  const lost = await run(['--hive', dir, 'decisions', 'preview', '--state', state]);
+  assert.match(lost.out, /^cut-off: none, and the record is missing although this hive was posted to before/);
+  assert.match(lost.out, /the next pass would post 0 /);
+  assert.equal(fs.existsSync(state), false);
 });
