@@ -6,9 +6,9 @@
  * the slot is named by the schedule, never by the clock reading (task.ts). A slot fires only when it falls after the
  * task was first stored and after the newest slot already claimed for the task, so neither a second scheduler, nor a
  * restart, nor a wall clock stepped backwards can fire a slot twice or fire an older slot after a newer one. A clock
- * stepped forwards over several slots fires only the latest of them, once; slots it skipped are not run (missed-run
- * policy and retries are not part of this module yet). At claim, the task definition is frozen into the run row; the
- * run uses that snapshot whatever is edited later.
+ * stepped forwards over several slots fires only the latest of them, once; slots it skipped are not run. The same rule
+ * is the missed-run policy: slots that fell due while no scheduler ran yield one run, of the latest. At claim, the task
+ * definition is frozen into the run row; the run uses that snapshot whatever is edited later.
  *
  * Lease. Only the holder of the task's lease (lease.ts) claims or runs it, and the holder heartbeats while its runner
  * works. A live holder on this host is never taken over; a dead one's run is resumed by the next holder. A run whose

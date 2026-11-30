@@ -232,6 +232,11 @@ export class SchedulerStore {
       ON CONFLICT (id) DO UPDATE SET definition = excluded.definition, updated_at = excluded.updated_at`).run(def.id, JSON.stringify(def), now, now);
   }
 
+  /** Removes a task's definition, so it is no longer ticked; its runs are kept as a record. */
+  removeTask(id: string): void {
+    this.db.prepare('DELETE FROM scheduler_tasks WHERE id = ?').run(id);
+  }
+
   getTask(id: string): ScheduledTask | null {
     const r = this.db.prepare('SELECT definition FROM scheduler_tasks WHERE id = ?').get(id) as Row | undefined;
     return r ? (JSON.parse(String(r.definition)) as ScheduledTask) : null;
