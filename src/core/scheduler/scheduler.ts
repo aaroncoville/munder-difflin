@@ -64,9 +64,10 @@
  *
  * Usage limits. A run the CLI stopped because the account's usage limit was reached (usageLimit.ts) is marked failed
  * and, when the CLI said when the limit resets, re-queued: a run of its own (its own id, cost row and done mail) for the
- * same slot and frozen definition, claimed in the same write, that starts no earlier than the reset. A limit whose
- * reset time cannot be read is not re-queued. Only the latest slot runs, so a re-queued run still waiting when the
- * task's next slot falls due gives way to that slot.
+ * same slot and frozen definition, claimed in the same write, that starts no earlier than the reset. A slot is
+ * re-queued at most once, and a limit whose reset time cannot be read, or is not in the future, is not re-queued, so
+ * a limit that stays on costs at most two launches per slot. Only the latest slot runs, so a re-queued run that has
+ * not started when the task's next slot falls due gives way to that slot, whatever its reset time.
  *
  * A runner that throws marks the run failed with its reason; it writes no cost row and no mail, and is not retried. A
  * run whose CLI did not succeed (a usage limit, a budget stop, an error) gets its cost row as any other, and is marked
@@ -306,16 +307,20 @@ export class Scheduler {
       }
       if (this.paused(def, report, problem)) return;
       let run = this.openRun(taskId);
-      if (run && run.state === 'claimed' && run.notBefore !== null && run.notBefore > now) {
+      if (run && run.state === 'claimed' && run.notBefore !== null) {
+        // A re-queued run that has not started gives way to a newer due slot of its task whatever its reset time, so
+        // one start never runs both; otherwise it waits for the reset.
         const due = this.dueSlot(def, createdAt, now);
-        if (!due) {
+        if (!due && run.notBefore > now) {
           report.skipped.push({ taskId, reason: `task ${taskId}: run ${run.id} was stopped by a usage limit and waits for it; the limit resets at ${new Date(run.notBefore).toISOString()}, and the run starts then` });
           return;
         }
-        this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?",
-          `the run waited for a usage limit to reset, and the task's slot ${due.key} fell due first; only the latest slot runs, so this one gives way to it`, now, run.id);
-        report.ran.push({ taskId, runId: run.id, slot: run.slot, state: 'failed' });
-        run = null;
+        if (due) {
+          this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?",
+            `the run was re-queued after a usage limit, and the task's slot ${due.key} fell due before it started; only the latest slot runs, so this one gives way to it`, now, run.id);
+          report.ran.push({ taskId, runId: run.id, slot: run.slot, state: 'failed' });
+          run = null;
+        }
       }
       if (run && run.state === 'running' && !run.runner && run.runnerMarker) {
         const why = await this.adoptUnrecorded(run, lease);

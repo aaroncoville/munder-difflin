@@ -172,3 +172,22 @@ test('Given a usage limit that stays on, when the scheduler ticks every minute f
   assert.equal(jobs[2].slot, '2026-11-22T07:19');
 });
 
+test('Given a re-queued run whose reset time has passed while the app was closed past the task\'s next slot, when the scheduler starts, then only the newest slot runs', LIMIT, async (t) => {
+  const f = floor(t);
+  const store = open(t, f);
+  store.putTask(taskDef(f), at(0, 6));
+  const { runner, jobs } = sequence(f, [limited(at(1, 12))]);
+  let now = at(1, 7, 20);
+  const s = new Scheduler({ store, hiveRoot: f.hiveRoot, runner, now: () => now });
+  await s.tick();
+  now = at(2, 8, 30);
+  const restarted = new Scheduler({ store, hiveRoot: f.hiveRoot, runner, now: () => now });
+  await restarted.tick();
+  now = at(2, 8, 31);
+  await restarted.tick();
+  assert.equal(jobs.length, 2, 'the first day\'s run, then only the second day\'s');
+  assert.equal(jobs[1].slot, '2026-11-22T07:19');
+  const runs = store.runs();
+  assert.deepEqual(runs.map((r) => [r.slot, r.state]), [['2026-11-21T07:19', 'failed'], ['2026-11-21T07:19~limit1', 'failed'], ['2026-11-22T07:19', 'done']]);
+  assert.match(runs[1].failure, /2026-11-22T07:19/);
+});
