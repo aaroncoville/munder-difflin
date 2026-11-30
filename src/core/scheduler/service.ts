@@ -168,7 +168,11 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       timer = (o.setInterval ?? setInterval)(() => tick(), o.tickMs ?? SCHEDULER_TICK_MS);
       await tick();
     } catch (e) {
-      if (!stopped) o.log({ kind: 'scheduler-not-started', reason: (e as Error).message });
+      if (!stopped) {
+        const reason = (e as Error).message;
+        o.log({ kind: 'scheduler-not-started', reason });
+        try { o.onNotStarted?.(reason); } catch { /* best effort */ }
+      }
     }
   })();
 

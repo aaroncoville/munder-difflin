@@ -206,3 +206,13 @@ test('Given a core.db the store refuses, when the scheduler is started, then it 
   assert.match(told[0], /schema version 9/);
   assert.equal(s.built.length, 0);
 });
+
+test('Given a scheduler whose runner cannot be built, when it starts, then it does not throw, and why it did not start is reported for the board as well as logged', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const told = [];
+  const service = V.startSchedulerService({ ...s.o, runner: () => { throw new Error('no seat settings folder is set'); }, onNotStarted: (why) => told.push(why) });
+  await service.ready;
+  assert.match(s.logged.find((e) => e.kind === 'scheduler-not-started').reason, /no seat settings folder/);
+  assert.match(told[0] ?? '', /no seat settings folder/);
+  await service.stop(0);
+});
