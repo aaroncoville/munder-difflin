@@ -81,3 +81,15 @@ test('a place that no longer holds the named ask is refused, and no other entry 
   assert.equal(hive.settleAsk('c1', { index: 1, q: 'Ship it?', askedAt: T2 }, { a: 'yes', answeredAt: T2 }), 'gone');
   assert.deepEqual(entries().map((e) => e.a), [undefined, undefined]);
 });
+
+for (const where of ['first', 'last']) {
+  test(`with a second card of the same id placed ${where}, a board answer writes nothing and says the card changed`, (t) => {
+    const { hive, file } = floor(t, [{ q: 'Ship it?', askedAt: T1 }]);
+    const tasks = JSON.parse(fs.readFileSync(file, 'utf8')).tasks;
+    const twin = { ...tasks[0], title: 'Twin' };
+    fs.writeFileSync(file, JSON.stringify({ tasks: where === 'first' ? [twin, ...tasks] : [...tasks, twin] }));
+    assert.equal(hive.settleAsk('c1', { index: 0, q: 'Ship it?', askedAt: T1 }, { a: 'yes', answeredAt: T2 }), 'gone');
+    assert.equal(hive.settleAsk('c1', { index: 0, q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'gone');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).tasks.map((c) => [c.humanQA[0].a, c.humanQA[0].dismissedAt]), [[undefined, undefined], [undefined, undefined]]);
+  });
+}

@@ -379,16 +379,18 @@ export interface AskRef {
  * card `cardId`, if it still has the same question and time, gets `fields` spread over it, and every other
  * entry, and every other field of that one (a recorded Slack thread, say), is left as it is. No other entry is
  * looked for. Returns the new cards, or null with why nothing was written: the ask is answered or dismissed
- * already, or that place no longer holds it.
+ * already, or that place no longer holds it, or more than one card has the id.
  */
 export function settleAsk(cards: unknown[], cardId: string, ref: AskRef, fields: { a: string; answeredAt: string } | { dismissedAt: string }): { next: unknown[] | null; outcome: 'settled' | 'already-answered' | 'gone' } {
-  const cardIndex = cards.findIndex((c) => isObject(c) && c.id === cardId);
-  const card = cardIndex >= 0 ? (cards[cardIndex] as Card) : null;
-  if (!card || !Array.isArray(card.humanQA)) return { next: null, outcome: 'gone' };
-  const entry = card.humanQA[ref.index];
+  // With two cards carrying the id, the board cannot say which one it showed: nothing is written.
+  const sole = soleCard(cards, cardId);
+  if (!sole || sole === 'duplicate' || !Array.isArray(sole.card.humanQA)) return { next: null, outcome: 'gone' };
+  const { cardIndex, card } = sole;
+  const humanQA = card.humanQA as unknown[];
+  const entry = humanQA[ref.index];
   if (!isObject(entry) || entry.q !== ref.q || entry.askedAt !== ref.askedAt) return { next: null, outcome: 'gone' };
   if (nonEmpty(entry.a) || entry.dismissedAt) return { next: null, outcome: 'already-answered' };
-  return { next: withEntry(cards, { cardIndex, card, list: card.humanQA }, ref.index, { ...entry, ...fields }), outcome: 'settled' };
+  return { next: withEntry(cards, { cardIndex, card, list: humanQA }, ref.index, { ...entry, ...fields }), outcome: 'settled' };
 }
 
 const askKey = (a: OpenAsk): string => `${a.cardId}#${a.index}#${a.askedAt ?? ''}`;
