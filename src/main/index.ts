@@ -92,6 +92,9 @@ import { buildWorkerLaunch } from './workerLaunch';
 import { isFolderName, RefusedRosterId, RegistryUnreadable, shortTarget } from '../core/messageTarget';
 import { HookRuntimeUnavailable } from '../core/hookRuntime';
 import { PrivateDirRefused, registerPrivateDir } from '../core/privateDirs';
+import { headlessStreamRunner } from '../core/scheduler/headlessRunner';
+import { schedulerServiceSettings, startSchedulerService, type SchedulerService } from '../core/scheduler/service';
+import { coreDbPath, openSchedulerStore } from '../core/scheduler/store';
 import { sourceCheckout } from '../core/repoInstructions';
 import { SeatSettingsRefused } from '../core/seatSettings';
 import { relocationEnv } from '../core/launchLine';
@@ -5625,6 +5628,7 @@ function bootstrapHiveServices(): void {
   control.replaceAutoDeliveryPauses(readConfig().autoDeliveryPausedAgents ?? []);
   archiveOrphanedAgents(); // #57/#58: archive stale archived:false entries with no live PTY
   hive.startRouter();
+  startScheduledRuns();
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.
@@ -6088,6 +6092,29 @@ function onSystemResume(reason: string): void {
   }, 15_000);
 }
 
+/** Scheduled headless runs (core/scheduler/service.ts): off unless the scheduledRuns setting is { "enabled": true }.
+ *  Off, nothing is opened or built and no run can start. Task definitions are read from a private folder of the
+ *  app's, which no agent can write, so no agent can schedule a run. */
+let scheduledRuns: SchedulerService | null = null;
+function startScheduledRuns(): void {
+  const settings = schedulerServiceSettings(readConfig().scheduledRuns);
+  if (!settings.enabled) return;
+  const userData = app.getPath('userData');
+  const tasksDir = join(userData, 'scheduled-tasks');
+  registerPrivateDir(tasksDir, 'the scheduled tasks folder');
+  const log = (event: Record<string, unknown>): void => { try { hive.appendLog(event); } catch { /* best effort */ } };
+  startSchedulerService({
+    settings, tasksDir, log,
+    hiveRoot: () => hive.root(),
+    settingsDir: join(userData, 'seat-settings'),
+    openStore: () => {
+      const root = hive.root() as string;
+      return openSchedulerStore({ path: coreDbPath({ hiveRoots: [root] }), hiveRoots: [root] });
+    },
+    runner: () => headlessStreamRunner(hive.scheduledRunSeat()),
+  }).then((s) => { scheduledRuns = s; }, (e) => log({ kind: 'scheduler-not-started', reason: (e as Error).message }));
+}
+
 app.whenReady().then(() => {
   app.setAboutPanelOptions({ applicationName: PRODUCT_NAME, credits: UNOFFICIAL_NOTICE });
   // Realtime Michael mic-gate hygiene (rt-8 / Pam rt-10 nit): the voice session
@@ -6221,6 +6248,7 @@ app.on('window-all-closed', () => {
 let analyticsFlushed = false;
 app.on('will-quit', (e) => {
   try { writeRootsDryRun.flushAll(); } catch { /* best-effort */ }
+  try { scheduledRuns?.stop(); scheduledRuns = null; } catch { /* best-effort */ }
   // Cost rows still queued for the ledger's lock: written now, or reported in log.jsonl.
   try { hive.flushCostLedger(); } catch (err) { console.error('[hive] flushCostLedger:', err); }
   if (analyticsFlushed) return;

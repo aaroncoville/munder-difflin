@@ -19,6 +19,7 @@
  * Everything here runs in the Electron main process.
  */
 import { agentEnabledPlugins, agentPluginList, claudeUserDir, knownPluginIds } from './agentPlugins';
+import type { HeadlessRunnerSeat } from '../core/scheduler/headlessRunner';
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
@@ -797,6 +798,17 @@ export class HiveManager {
   }
   /** The folder staged and verified, or a HookRuntimeUnavailable. A file found changed is reported
    *  as changed before it is staged afresh from the app's own text. */
+  /** What a scheduled headless run in this hive needs besides its task (core/scheduler/headlessRunner.ts): the hive,
+   *  the seat settings folder and the staged hook runtime, and a plugin map with every plugin the owner has turned
+   *  off, since a run nobody watches gets no plugin. Throws when any of them cannot be had. */
+  scheduledRunSeat(): HeadlessRunnerSeat {
+    const hiveRoot = this.root();
+    if (!hiveRoot) throw new Error('no hive is open');
+    if (!this.seatSettingsDir) throw new Error('no seat settings folder is set');
+    if (!this.hookRuntimeDir) throw new Error('no hook runtime folder is set');
+    const enabledPlugins = agentEnabledPlugins(knownPluginIds(claudeUserDir()), []);
+    return { hiveRoot, settingsDir: this.seatSettingsDir, hookRuntime: this.stagedRuntime(), enabledPlugins, noPlugins: Object.keys(enabledPlugins).length === 0 };
+  }
   private stagedRuntime(): StagedHookRuntime {
     const dir = this.hookRuntimeDir as string;
     try {
