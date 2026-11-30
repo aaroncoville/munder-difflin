@@ -67,6 +67,7 @@ test('a scheduled run is given the hive socket, its agent\'s id and a scheduled 
   assert.match(id.env.HIVE_SPAWN_TOKEN, /^sched-[0-9a-f]{32}$/);
   const other = f.hive.scheduledHookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-2' });
   assert.notEqual(other.env.HIVE_SPAWN_TOKEN, id.env.HIVE_SPAWN_TOKEN, 'one per run');
+  assert.equal(f.hive.scheduledRunSeat().hookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-3' }).env.AGENT_ID, 'jim', 'the scheduled seat carries it');
 });
 
 test('a scheduled run\'s writes are judged by its own roots, a refused one as a normal hook deny; once its token is revoked it fails open', async (t) => {

@@ -834,7 +834,8 @@ export class HiveManager {
     if (!this.seatSettingsDir) throw new Error('no seat settings folder is set');
     if (!this.hookRuntimeDir) throw new Error('no hook runtime folder is set');
     const enabledPlugins = agentEnabledPlugins(knownPluginIds(claudeUserDir()), []);
-    return { hiveRoot, settingsDir: this.seatSettingsDir, hookRuntime: this.stagedRuntime(), enabledPlugins, noPlugins: Object.keys(enabledPlugins).length === 0 };
+    return { hiveRoot, settingsDir: this.seatSettingsDir, hookRuntime: this.stagedRuntime(), enabledPlugins, noPlugins: Object.keys(enabledPlugins).length === 0,
+      hookIdentity: (who) => this.scheduledHookIdentity(who) };
   }
   private stagedRuntime(): StagedHookRuntime {
     const dir = this.hookRuntimeDir as string;
