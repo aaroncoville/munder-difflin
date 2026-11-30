@@ -39,9 +39,9 @@
  * timeout has no result object, so its cost is unknown: totalCostUsd is null, not 0.
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { CLAUDE_CONFIG_KEEP } from './claudeEnv';
 import { claudeSettingsExcess, MANAGED_CLAUDE_SETTINGS } from './claudeSettingsAdmission';
 import { type ProcRow } from './heavyJob';
@@ -158,6 +158,16 @@ export interface HeadlessSeatOptions {
    *  path its launch line names belongs to this launch and no other one of the agent's; the file is removed when the
    *  run ends. Without it, every headless launch of the agent shares one settings file. */
   launchKey?: string;
+  /** A private folder (absolute) the CLI's stdout and stderr are written to, as files of this launch's own
+   *  (headlessOutputFiles), instead of pipes this process holds: so the CLI's result outlives this process, and a run
+   *  that ends after it can still be read. Needs a launch key. The files are made new (never one already there, never
+   *  through a link) and readable by their owner only; they are left in place for the caller to remove. */
+  outputDir?: string;
+}
+
+/** The files a launch's stdout and stderr are written to in `outputDir`, named by its launch key. */
+export function headlessOutputFiles(outputDir: string, launchKey: string): { stdout: string; stderr: string } {
+  return { stdout: join(outputDir, `${launchKey}.stdout`), stderr: join(outputDir, `${launchKey}.stderr`) };
 }
 
 /** How a launch's own settings file is named apart from every seat's shared one in the private folder, so that one
@@ -302,6 +312,9 @@ export function buildHeadlessLaunch(o: HeadlessSeatOptions): HeadlessLaunch {
       ? 'the plugin map names plugins although noPlugins says there are none'
       : 'the plugin map is empty; pass noPlugins: true when the owner has no plugins to list');
   }
+  if (o.outputDir !== undefined && (o.launchKey === undefined || !isAbsolute(o.outputDir))) {
+    throw new HeadlessSeatRefused('an output folder needs a launch key to name its files, and an absolute path');
+  }
   if (o.launchKey !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(o.launchKey)) {
     throw new HeadlessSeatRefused('the launch key is not 1 to 128 letters, digits, dots, underscores or dashes');
   }
@@ -420,6 +433,57 @@ function signalProcess(pid: number, sig: NodeJS.Signals | 0): boolean {
   try { process.kill(pid, sig); return true; } catch { return false; }
 }
 
+/** What a run's output says, judged as the seat judges a run it watched: the result is the last JSON result line of
+ *  stdout. `error`, when given (the CLI could not start, passed the output bound or timed out), decides the run
+ *  failed and no result is read. With `exitKnown` false (a CLI that ended while nobody watched it, whose exit code
+ *  is lost), the exit code is not judged and the result line alone decides. `complete` says whether stdout ends with
+ *  a well-formed result object at all: a run without one did not finish. */
+export function judgeHeadlessOutput(i: { stdout: string; exitCode: number | null; signal: string | null; exitKnown?: boolean; error?: string | null }): {
+  ok: boolean; outcome: HeadlessOutcome; result: string | null; sessionId: string | null; totalCostUsd: number | null; subtype: string | null; error: string | null; complete: boolean;
+} {
+  const r = i.error ? null : parseHeadlessOutput(i.stdout).result;
+  const cost = r && typeof r.total_cost_usd === 'number' && Number.isFinite(r.total_cost_usd) ? r.total_cost_usd : null;
+  const subtype = r ? text(r.subtype) : null;
+  const problem = r ? headlessResultProblem(r) : null;
+  const budgetStop = subtype === BUDGET_STOP_SUBTYPE;
+  let error = i.error ?? null;
+  if (!error && !r) error = 'the CLI\'s output does not end with a JSON result object';
+  else if (!error && problem) error = `the CLI's result is malformed: ${problem}`;
+  else if (!error && budgetStop) error = 'the CLI stopped at its budget';
+  else if (!error && i.exitKnown !== false && i.exitCode !== 0) error = `the CLI exited with ${i.exitCode === null ? `signal ${i.signal}` : `code ${i.exitCode}`}`;
+  else if (!error && r?.is_error !== false) error = 'the CLI\'s result is an error';
+  else if (!error && subtype !== 'success') error = `the CLI's result is ${subtype}, not success`;
+  const ok = error === null;
+  return {
+    ok, outcome: ok ? 'success' : budgetStop ? 'budget-stop' : 'failed', result: r ? text(r.result) : null,
+    sessionId: r ? text(r.session_id) : null, totalCostUsd: cost, subtype, error, complete: r !== null && problem === null,
+  };
+}
+
+/** The error a run fails with when its `stream` passed the output bound. */
+function overBoundError(stream: 'stdout' | 'stderr', limit: number): string {
+  return `the CLI's ${stream} passed the output bound of ${limit} bytes, so it was killed`;
+}
+
+/** Up to `limit` bytes of a file (never through a link), and whether it holds more. Empty when it cannot be read. */
+export function readBounded(file: string, limit: number): { text: string; over: boolean } {
+  let fd: number;
+  try { fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch { return { text: '', over: false }; }
+  try {
+    const size = fstatSync(fd).size;
+    const buf = Buffer.alloc(Math.min(size, limit));
+    let got = 0;
+    while (got < buf.length) {
+      const n = readSync(fd, buf, got, buf.length - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    return { text: buf.subarray(0, got).toString('utf8'), over: size > limit };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** How often a timed-out run's group is checked for having gone, before the grace runs out. */
 const GROUP_POLL_MS = 50;
 
@@ -433,6 +497,7 @@ export function runHeadlessSeat(o: HeadlessSeatOptions): Promise<HeadlessRun> {
   const grace = o.killGraceMs ?? HEADLESS_KILL_GRACE_MS;
   const readTable = o.processTable ?? probeProcessGroups;
   const pollMs = o.processPollMs ?? HEADLESS_PROCESS_POLL_MS;
+  const files = o.outputDir !== undefined ? headlessOutputFiles(o.outputDir, o.launchKey as string) : null;
   return new Promise<HeadlessRun>((resolveRun) => {
     const limit = o.maxOutputBytes ?? HEADLESS_MAX_OUTPUT_BYTES;
     const out = { stdout: '', stderr: '' };
@@ -452,41 +517,55 @@ export function runHeadlessSeat(o: HeadlessSeatOptions): Promise<HeadlessRun> {
       for (const t of timers) { clearTimeout(t); clearInterval(t); }
       // A launch's own settings file is used by this run only.
       if (o.launchKey !== undefined) { try { rmSync(launch.settingsFile, { force: true }); } catch { /* left for the folder's owner */ } }
+      // With output files, what the CLI wrote is read back now, no more than the bound of each.
+      if (files && !spawnError) {
+        for (const stream of ['stdout', 'stderr'] as const) {
+          const read = readBounded(files[stream], limit);
+          out[stream] = read.text;
+          if (read.over && !overflow) overflow = overBoundError(stream, limit);
+        }
+      }
       const { stdout, stderr } = out;
-      const r = spawnError || overflow || timedOut ? null : parseHeadlessOutput(stdout).result;
-      const cost = r && typeof r.total_cost_usd === 'number' && Number.isFinite(r.total_cost_usd) ? r.total_cost_usd : null;
-      const subtype = r ? text(r.subtype) : null;
-      const problem = r ? headlessResultProblem(r) : null;
-      const budgetStop = subtype === BUDGET_STOP_SUBTYPE;
-      let error = spawnError ?? overflow;
-      if (!error && timedOut) {
+      let preset = spawnError ?? overflow;
+      if (!preset && timedOut) {
         const others = swept.size ? ` and ${swept.size} of its subprocesses (with their groups)` : '';
-        error = `the run timed out after ${o.timeoutMs} ms and its process group${others} was sent ${killSignal}`
+        preset = `the run timed out after ${o.timeoutMs} ms and its process group${others} was sent ${killSignal}`
           + (sweepError ? `; its other subprocesses could not be listed (${sweepError})` : '');
-      } else if (!error && !r) error = 'the CLI\'s output does not end with a JSON result object';
-      else if (!error && problem) error = `the CLI's result is malformed: ${problem}`;
-      else if (!error && budgetStop) error = 'the CLI stopped at its budget';
-      else if (!error && exitCode !== 0) error = `the CLI exited with ${exitCode === null ? `signal ${signal}` : `code ${exitCode}`}`;
-      else if (!error && r?.is_error !== false) error = 'the CLI\'s result is an error';
-      else if (!error && subtype !== 'success') error = `the CLI's result is ${subtype}, not success`;
-      const ok = error === null;
+      }
+      const j = judgeHeadlessOutput({ stdout, exitCode, signal, error: preset });
       resolveRun({
-        ok, outcome: ok ? 'success' : budgetStop ? 'budget-stop' : 'failed',
-        exitCode, signal, result: r ? text(r.result) : null, sessionId: r ? text(r.session_id) : null, totalCostUsd: cost,
-        subtype, error, stdout, stderr,
+        ok: j.ok, outcome: j.outcome,
+        exitCode, signal, result: j.result, sessionId: j.sessionId, totalCostUsd: j.totalCostUsd,
+        subtype: j.subtype, error: j.error, stdout, stderr,
         argv: launch.argv, cwd: launch.cwd, settingsFile: launch.settingsFile, outputFile: o.outputFile ?? null,
         timedOut, killSignal, swept: swept.size, sweepError, startedAt,
       });
     };
     let child: ChildProcess;
     const startedAt = Date.now();
+    // With an output folder, the CLI writes to files of this launch's own, made new here, so its output outlives this
+    // process; the parent's copies of the descriptors are closed once the CLI holds its own.
+    const fds: number[] = [];
+    const closeFds = (): void => { for (const fd of fds.splice(0)) { try { closeSync(fd); } catch { /* already closed */ } } };
+    if (files) {
+      try {
+        const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
+        fds.push(openSync(files.stdout, flags, 0o600));
+        fds.push(openSync(files.stderr, flags, 0o600));
+      } catch (e) {
+        closeFds();
+        finish(null, null, `the CLI was not started: its output file could not be made new: ${(e as Error).message}`);
+        return;
+      }
+    }
     try {
       o.onLaunch?.({ settingsFile: launch.settingsFile, argv: launch.argv });
-    } catch (e) { finish(null, null, `the CLI was not started: its caller refused the launch: ${(e as Error).message}`); return; }
+    } catch (e) { closeFds(); finish(null, null, `the CLI was not started: its caller refused the launch: ${(e as Error).message}`); return; }
     try {
       // detached: the CLI leads a new process group, which its own children join unless they start their own.
-      child = spawn(launch.argv[0], launch.argv.slice(1), { cwd: launch.cwd, env: launch.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-    } catch (e) { finish(null, null, (e as Error).message); return; }
+      child = spawn(launch.argv[0], launch.argv.slice(1), { cwd: launch.cwd, env: launch.env, stdio: files ? ['ignore', fds[0], fds[1]] : ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (e) { closeFds(); finish(null, null, (e as Error).message); return; }
+    closeFds();
     if (child.pid !== undefined && o.onSpawn) {
       try { o.onSpawn({ pid: child.pid, pgid: process.platform === 'win32' ? null : child.pid }); } catch { /* the caller's to report */ }
     }
@@ -527,8 +606,23 @@ export function runHeadlessSeat(o: HeadlessSeatOptions): Promise<HeadlessRun> {
       if (running || leftBehind) signalGroup(child, sig);
       for (const pid of targets) if (signalProcess(pid, sig)) swept.add(pid);
     };
+    /** The CLI's `stream` passed the output bound: the same kill a timeout ends in, so nothing it started outlives it. */
+    const passedBound = (stream: 'stdout' | 'stderr'): void => {
+      overflow = overBoundError(stream, limit);
+      killSignal = 'SIGKILL';
+      signalGroup(child, 'SIGKILL');
+      void sweep('SIGKILL');
+    };
     let reading = false;
     const recorder = setInterval(() => {
+      // With output files, the bound is their size, checked on each poll while the CLI runs (and again at the end).
+      if (files && !overflow && cliRunning()) {
+        for (const stream of ['stdout', 'stderr'] as const) {
+          let size = 0;
+          try { size = statSync(files[stream]).size; } catch { /* not there: nothing written */ }
+          if (size > limit) { passedBound(stream); break; }
+        }
+      }
       if (reading || !cliRunning()) return;
       reading = true;
       void read().then((rows) => { reading = false; if (rows) record(rows); });
@@ -545,11 +639,7 @@ export function runHeadlessSeat(o: HeadlessSeatOptions): Promise<HeadlessRun> {
       if (overflow) return;
       const n = Buffer.byteLength(d, 'utf8');
       if (bytes[stream] + n > limit) {
-        overflow = `the CLI's ${stream} passed the output bound of ${limit} bytes, so it was killed`;
-        // The same kill a timeout ends in, so nothing the CLI started outlives it either.
-        killSignal = 'SIGKILL';
-        signalGroup(child, 'SIGKILL');
-        void sweep('SIGKILL');
+        passedBound(stream);
         return;
       }
       bytes[stream] += n;
