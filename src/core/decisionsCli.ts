@@ -23,7 +23,7 @@ export const DECISIONS_CLI_USAGE = `usage: hive [--hive <dir>] decisions preview
 
 Prints what the decisions service's next pass would post to Slack, without
 posting, writing or reading any thread: the cut-off, how many open asks are
-older than it (never posted unless their card sets "postToSlack": true), and
+older than it (never posted unless the card is opted in with post), and
 the card ids of the asks it would post (at most ${POSTS_PER_PASS} a pass).
 
 options:

@@ -168,3 +168,7 @@ test('the CLI uses only this hive\'s record: another hive\'s, copied in, counts 
   assert.equal(ok.code, 0);
 });
 
+test('the help names the opt-in command, not a card field', () => {
+  assert.doesNotMatch(C.DECISIONS_CLI_USAGE, /postToSlack/);
+  assert.match(C.DECISIONS_CLI_USAGE, /opted in with post/);
+});
