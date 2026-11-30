@@ -595,3 +595,13 @@ test('asks on cards that share an id are not posted', async (t) => {
   assert.match(slack.posts[0].text, /\(`c2`\)/);
 });
 
+test('a per-pass cap above five is held at five; a smaller one is kept', async (t) => {
+  const asks = Array.from({ length: 7 }, (_, i) => ({ id: `k${i}`, title: `K${i}`, humanQA: [{ q: `Q${i}?`, askedAt: '2026-11-30T10:00:00.000Z' }] }));
+  const file = ledger(t, asks);
+  const slack = fakeSlack();
+  assert.equal((await service(file, slack, { postsPerPass: 6 }).pass()).posted, 5);
+  const state = { version: 1, since: OLD, threads: {}, handled: [] };
+  const open = D.openAsks(asks);
+  assert.equal(D.planPosts(open, state, 50).post.length, 5);
+  assert.equal(D.planPosts(open, state, 2).post.length, 2);
+});

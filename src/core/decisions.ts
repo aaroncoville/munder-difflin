@@ -169,6 +169,8 @@ export interface PostPlan {
 }
 
 export function planPosts(asks: OpenAsk[], state: DecisionsState, cap: number = POSTS_PER_PASS): PostPlan {
+  // A smaller cap is allowed; a larger one is not.
+  cap = Math.min(POSTS_PER_PASS, Math.max(1, Math.floor(cap) || 1));
   const plan: PostPlan = { post: [], carried: [], older: [], unrecorded: [] };
   const since = Date.parse(state.since);
   for (const ask of asks) {
