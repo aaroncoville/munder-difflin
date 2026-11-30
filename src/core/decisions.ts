@@ -144,7 +144,30 @@ function threadCounts(tasks: unknown): Map<string, number> {
   return counts;
 }
 
-/** True when `threadTs` in `channel` is a thread an ask was posted in, by the ledger at `ledgerPath`. An unreadable ledger is no thread. */
+/**
+ * The part of the rule for trusting a recorded thread that the ledger alone can answer: the thread is in
+ * `channel`, and exactly one entry names it. The other part, that its first message is this bot's post for that
+ * card, needs Slack, and only DecisionsService checks it.
+ */
+function soleThreadIn(counts: Map<string, number>, thread: DecisionThread, channel: string): boolean {
+  return thread.channel === channel && counts.get(`${thread.channel}:${thread.ts}`) === 1;
+}
+
+/** The id of the card whose entry names `thread`, or null. */
+function cardNaming(tasks: unknown, thread: DecisionThread): string | null {
+  if (!Array.isArray(tasks)) return null;
+  for (const card of tasks) {
+    if (!isObject(card) || !Array.isArray(card.humanQA)) continue;
+    for (const entry of card.humanQA) {
+      const t = isObject(entry) ? threadOf(entry) : undefined;
+      if (t && t.channel === thread.channel && t.ts === thread.ts) return typeof card.id === 'string' ? card.id : null;
+    }
+  }
+  return null;
+}
+
+/** True when an entry of the ledger at `ledgerPath` names `threadTs` in `channel`. That anything could have
+ *  written; it is not proof the thread is a decision thread. An unreadable ledger names no thread. */
 export function isDecisionThread(ledgerPath: string, channel: string, threadTs: string): boolean {
   try {
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as unknown;
@@ -274,7 +297,7 @@ export function recordAnswer(ledgerPath: string, ask: OpenAsk, thread: DecisionT
       return null;
     }
     const named = threadOf(at.entry);
-    if (!named || named.channel !== thread.channel || named.ts !== thread.ts || threadCounts(cards).get(`${thread.channel}:${thread.ts}`) !== 1) {
+    if (!named || named.channel !== thread.channel || named.ts !== thread.ts || !soleThreadIn(threadCounts(cards), named, thread.channel)) {
       result = { outcome: 'other-thread' };
       return null;
     }
@@ -331,6 +354,8 @@ export class DecisionsService {
   /** Recorded threads already reported as not trusted, so each is reported once. */
   private readonly distrusted = new Set<string>();
   private botId: string | null = null;
+  /** Threads that passed the whole rule this run (`channel:ts` to the card), so the app's listener can leave them alone. */
+  private readonly verified = new Map<string, string>();
 
   constructor(private readonly opts: DecisionsOptions) {}
 
@@ -363,7 +388,7 @@ export class DecisionsService {
       try {
         if (ask.slack) {
           const key = `${ask.slack.channel}:${ask.slack.ts}`;
-          if (ask.slack.channel !== this.opts.channel || counts.get(key) !== 1) { this.distrust(ask, 'the thread is in another channel, or more than one entry names it', report); continue; }
+          if (!soleThreadIn(counts, ask.slack, this.opts.channel)) { this.distrust(ask, 'the thread is in another channel, or more than one entry names it', report); continue; }
           if (await this.takeReply(ask as OpenAsk & { slack: DecisionThread }, now(), report)) report.answered++;
           continue;
         }
@@ -387,8 +412,27 @@ export class DecisionsService {
     return report;
   }
 
+  /**
+   * True for a thread whose replies are this service's to read: one it has found to pass the whole rule (this
+   * bot's post for the card, in the configured channel), which the ledger still names on that card alone. Any
+   * other thread named in the ledger, checked or not, is not.
+   */
+  skipsThread(channel: string, threadTs: string): boolean {
+    const thread = { channel, ts: threadTs };
+    const cardId = this.verified.get(`${channel}:${threadTs}`);
+    if (!cardId) return false;
+    try {
+      const ledger = JSON.parse(readFileSync(this.opts.ledgerPath, 'utf8')) as unknown;
+      const tasks = isObject(ledger) ? ledger.tasks : [];
+      return soleThreadIn(threadCounts(tasks), thread, this.opts.channel) && cardNaming(tasks, thread) === cardId;
+    } catch {
+      return false;
+    }
+  }
+
   private distrust(ask: OpenAsk, why: string, report: DecisionsPassReport): void {
     const key = `${askKey(ask)}@${ask.slack?.channel}:${ask.slack?.ts}`;
+    if (ask.slack) this.verified.delete(`${ask.slack.channel}:${ask.slack.ts}`);
     if (this.distrusted.has(key)) return;
     this.distrusted.add(key);
     report.errors.push(`${ask.cardId}: recorded thread not used: ${why}`);
@@ -409,6 +453,7 @@ export class DecisionsService {
       this.distrust(ask, 'its first message was not posted by this bot for this card', report);
       return false;
     }
+    this.verified.set(`${channel}:${ts}`, ask.cardId);
     const menu = askMenu(ask.q);
     const theirs = r.messages
       .filter((m) => m.ts !== ts && m.user === this.opts.userId && !m.bot_id && (!m.subtype || m.subtype === 'thread_broadcast') && !this.handled.has(m.ts))

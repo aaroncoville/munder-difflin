@@ -91,3 +91,9 @@ test('a ledger lock held by another process holds a pass up for a quarter of a s
   assert.equal(calls.posts, 1, 'the ask was posted; recording its thread waited for the lock');
   assert.ok(took < 2_000, `the pass waited ${took} ms for the lock`);
 });
+
+test('with the service off, the listener skips no thread', async (t) => {
+  const { h } = host(t, {});
+  await h.start();
+  assert.equal(h.skipsThread('C', '1.1'), false);
+});

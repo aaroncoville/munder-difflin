@@ -63,7 +63,7 @@ import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessio
 import { listIssues, listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import { DecisionsHost } from './decisionsHost';
-import { isDecisionThread, slackWebApi } from '../core/decisions';
+import { slackWebApi } from '../core/decisions';
 import {
   WebhookServer,
   type WebhookDispatch, type WebhookEndpointRef, type WebhookInbound, type WebhookTaskStatus
@@ -1960,14 +1960,9 @@ async function startSlackServer(): Promise<{ ok: boolean; url?: string; error?: 
     signingSecret: cfg.slackSigningSecret,
     channelId: cfg.slackChannelId,
     // A reply in a thread where an open question was posted is the decisions service's to read, not a request.
-    // Only in the channel the service posts to, and only while it is on: a thread named in the ledger is
+    // Only a thread the running decisions service has verified as its own: a thread named in the ledger is
     // otherwise just a value anything could have written.
-    skipThread: (channel, threadTs) => {
-      const root = hive.root();
-      const d = readConfig();
-      return !!root && d.decisionsEnabled === true && channel === d.decisionsSlackChannel?.trim()
-        && isDecisionThread(join(root, 'tasks.json'), channel, threadTs);
-    },
+    skipThread: (channel, threadTs) => decisionsHost.skipsThread(channel, threadTs),
     // Fires from the HTTP server's event loop (not the IPC thread); route through
     // liveWebContents() so a message arriving during window teardown can't throw.
     // Downloads any file attachments (bot token stays in main; local paths go to IPC).

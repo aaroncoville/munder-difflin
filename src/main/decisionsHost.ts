@@ -82,6 +82,11 @@ export class DecisionsHost {
     return this.say('running');
   }
 
+  /** True for a thread the running service has verified as its own; false while it is off. */
+  skipsThread(channel: string, threadTs: string): boolean {
+    return this.service?.skipsThread(channel, threadTs) ?? false;
+  }
+
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;

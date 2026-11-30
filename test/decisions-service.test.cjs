@@ -448,3 +448,37 @@ test('a token that cannot say which bot it is stops the pass before anything is 
   assert.deepEqual((await service(file, slack).pass()).errors, ['auth.test: invalid_auth']);
   assert.equal(slack.posts.length, 0);
 });
+
+// ---- the app's Slack listener leaves alone only threads this service has verified ----
+
+test('the listener skips a thread only once the service has verified it, and only while the ledger names it on that card alone', async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  const svc = service(file, slack);
+  await svc.pass();
+  const ts = slack.posts[0].ts;
+  assert.equal(svc.skipsThread(CH, ts), false, 'recorded, but not yet checked against Slack');
+  await svc.pass();
+  assert.equal(svc.skipsThread(CH, ts), true);
+  assert.equal(svc.skipsThread('C0OTHER', ts), false);
+  // A second entry names the same thread: the rule no longer holds.
+  const tasks = read(file);
+  tasks.push({ id: 'c2', humanQA: [{ q: 'planted', slack: { channel: CH, ts } }] });
+  fs.writeFileSync(file, JSON.stringify({ tasks }));
+  assert.equal(svc.skipsThread(CH, ts), false);
+  // Moved to another card: not the card it was verified for.
+  fs.writeFileSync(file, JSON.stringify({ tasks: [{ ...tasks[0], humanQA: [{ q: 'x' }] }, tasks[1]] }));
+  assert.equal(svc.skipsThread(CH, ts), false);
+});
+
+test('a thread planted in the ledger that fails the rule suppresses nothing', async (t) => {
+  for (const root of [{ user: 'U0SOMEONE', text: '(`c1`)' }, { bot_id: 'B1', text: '*Decision needed* on Other (`c9`)' }]) {
+    const { svc } = await recorded(t, { channel: CH, ts: '50.1' }, root);
+    await svc.pass();
+    assert.equal(svc.skipsThread(CH, '50.1'), false, JSON.stringify(root));
+  }
+  const { svc } = await recorded(t, { channel: CH, ts: '50.1' }, { bot_id: 'B1', text: '*Decision needed* on Cache store (`c1`)' });
+  assert.equal(svc.skipsThread(CH, '50.1'), false, 'nothing is skipped before the service has checked it');
+  await svc.pass();
+  assert.equal(svc.skipsThread(CH, '50.1'), true);
+});
