@@ -186,6 +186,15 @@ test('the terminal banner lists each waiting decision on one line, and is empty 
   assert.equal(banner, '2 decisions waiting for you:\n  [c1] Cache store: Which store should the cache use?\n  [c2] T2: Ship it? (in Slack)\n');
 });
 
+test('hive tasks open prints the banner from the ledger', (t) => {
+  const file = ledger(t, [card()]);
+  const { runHiveCli } = loadTs('src/core/hiveCli.ts');
+  let out = '';
+  const code = runHiveCli(['--hive', path.dirname(file), 'tasks', 'open'], {}, { stdout: (s) => { out += s; }, stderr: () => {} });
+  assert.equal(code, 0);
+  assert.equal(out, '1 decision waiting for you:\n  [c1] Cache store: Which store should the cache use?\n');
+});
+
 test('a thread recorded on any entry, answered or not, is a decision thread', (t) => {
   const file = ledger(t, [{ ...card(), humanQA: [{ q: 'x', a: 'y', slack: { channel: CH, ts: '5.5' } }] }]);
   assert.equal(D.isDecisionThread(file, CH, '5.5'), true);

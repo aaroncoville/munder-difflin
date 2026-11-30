@@ -1,5 +1,6 @@
 /**
- * `hive tasks add|patch|ask`: edits the task ledger (`<hive>/tasks.json`) from a shell.
+ * `hive tasks add|patch|ask`: edits the task ledger (`<hive>/tasks.json`) from a shell. `hive tasks open` prints
+ * the questions on it still waiting for an answer, for a terminal banner.
  *
  * An agent or a service that edits tasks.json with a file-edit tool does so outside the ledger lock, so its
  * write can interleave with the app's and either side's cards can be lost. These commands make the same edits
@@ -10,9 +11,10 @@
  * runHiveCli takes its arguments, environment and output as parameters and returns the exit status, so it can
  * be run in process; hiveCliMain.ts is the entry that wires it to the real process.
  */
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { TaskLedgerLockLost, TaskLedgerLockTimeout, updateTaskLedgerFile } from './taskLedgerFile';
+import { decisionsBanner, openAsks } from './decisions';
 
 export interface HiveCliIo {
   stdout: (text: string) => void;
@@ -57,6 +59,9 @@ commands:
   hive tasks ask <id> --q-file <path>
       Append the question in file <path> to card <id>'s humanQA list as
       { "q", "askedAt" }, and set the card's status to "blocked".
+  hive tasks open
+      Print the questions still waiting for an answer, one line each, for a
+      terminal banner. Prints nothing when none waits. Reads only.
 
 options:
   --hive <dir>     the hive folder (default: $HIVE_ROOT)
@@ -162,6 +167,16 @@ function refuseLedgerRuleBreak(patch: Card, id: string): void {
 }
 
 /** Runs `hive <argv…>` and returns its exit status. */
+/** The hive folder from --hive or $HIVE_ROOT, which must be a folder. */
+function hiveRoot(options: Map<string, string>, env: Record<string, string | undefined>): string {
+  const root = options.get('--hive') ?? env.HIVE_ROOT;
+  if (!root) throw new UsageError('no hive folder: pass --hive <dir> or set HIVE_ROOT');
+  let isDir = false;
+  try { isDir = statSync(root).isDirectory(); } catch { /* reported below */ }
+  if (!isDir) throw new CliError(`the hive folder ${root} is not a folder`);
+  return root;
+}
+
 export function runHiveCli(argv: string[], env: Record<string, string | undefined>, io: HiveCliIo): number {
   const readFile = io.readFile ?? ((path: string) => readFileBounded(path, HIVE_CLI_FILE_MAX_BYTES));
   try {
@@ -183,6 +198,21 @@ export function runHiveCli(argv: string[], env: Record<string, string | undefine
       if (rest.length !== 1 || !rest[0]) throw new UsageError(`tasks ${command} takes exactly one card id`);
       return rest[0];
     };
+
+    if (command === 'open') {
+      if (rest.length) throw new UsageError('tasks open takes no card id');
+      want();
+      const file = join(hiveRoot(options, env), 'tasks.json');
+      let text: string;
+      try { text = readFileSync(file, 'utf8'); } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+        throw e;
+      }
+      let ledger: unknown;
+      try { ledger = JSON.parse(text); } catch { throw new CliError(`${file} is not valid JSON`); }
+      io.stdout(decisionsBanner(openAsks((ledger as { tasks?: unknown } | null)?.tasks)));
+      return 0;
+    }
 
     let edit: (cards: unknown[]) => unknown[] | null;
     let report: () => string;
@@ -232,11 +262,7 @@ export function runHiveCli(argv: string[], env: Record<string, string | undefine
       throw new UsageError(`unknown command tasks ${command}`);
     }
 
-    const root = options.get('--hive') ?? env.HIVE_ROOT;
-    if (!root) throw new UsageError('no hive folder: pass --hive <dir> or set HIVE_ROOT');
-    let isDir = false;
-    try { isDir = statSync(root).isDirectory(); } catch { /* reported below */ }
-    if (!isDir) throw new CliError(`the hive folder ${root} is not a folder`);
+    const root = hiveRoot(options, env);
     const waitMs = lockWaitMs(env);
 
     updateTaskLedgerFile(join(root, 'tasks.json'), edit, waitMs === undefined ? {} : { waitMs });
