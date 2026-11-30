@@ -41,7 +41,7 @@ test('a board answer to one ask leaves an answer given in Slack to another ask o
   const { hive, file, entries } = floor(t, [{ q: 'First?', askedAt: T1 }, { q: 'Second?', askedAt: T2 }]);
   const [first] = D.openAsks(JSON.parse(fs.readFileSync(file, 'utf8')).tasks);
   D.recordThread(file, first, { channel: 'C1', ts: '100.1' });
-  assert.equal(D.recordAnswer(file, first, 'from Slack', new Date(T2)).outcome, 'recorded');
+  assert.equal(D.recordAnswer(file, first, { channel: 'C1', ts: '100.1' }, 'from Slack', new Date(T2)).outcome, 'recorded');
   assert.equal(hive.settleAsk('c1', { q: 'Second?', askedAt: T2 }, { a: 'from the board', answeredAt: T2 }), 'settled');
   assert.deepEqual(entries().map((e) => [e.a, e.answeredVia, e.slack?.ts]), [['from Slack', 'slack', '100.1'], ['from the board', undefined, undefined]]);
 });
@@ -50,7 +50,7 @@ test('a board answer to an ask answered in Slack first is refused, and the Slack
   const { hive, file, entries } = floor(t, [{ q: 'Ship it?', askedAt: T1 }]);
   const [ask] = D.openAsks(JSON.parse(fs.readFileSync(file, 'utf8')).tasks);
   D.recordThread(file, ask, { channel: 'C1', ts: '100.1' });
-  D.recordAnswer(file, ask, 'from Slack', new Date(T2));
+  D.recordAnswer(file, ask, { channel: 'C1', ts: '100.1' }, 'from Slack', new Date(T2));
   assert.equal(hive.settleAsk('c1', { q: 'Ship it?', askedAt: T1 }, { a: 'from the board', answeredAt: T2 }), 'already-answered');
   assert.equal(hive.settleAsk('c1', { q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'already-answered');
   assert.equal(entries()[0].a, 'from Slack');

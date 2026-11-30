@@ -2,11 +2,11 @@
  * Decisions: open questions to the operator (a card's `humanQA` entries with no answer), posted to Slack and
  * answered from there.
  *
- * Each open ask is posted once to one Slack channel as its own message, with its options numbered. The
- * operator answers by replying in that message's thread, with an option's number or with their own words.
- * Only replies from one configured Slack user id count; every other reply in the thread is ignored. The
- * answer is written into the same `humanQA` entry the app's own question board writes (`a`, `answeredAt`),
- * so the card, the board and the Slack thread hold one answer.
+ * Each open ask is posted once to one Slack channel as its own message. The operator answers by replying in
+ * that message's thread: with the printed number of an option when the ask has one numbered list, or in their
+ * own words. Only new, unedited replies from one configured Slack user id count; every other reply in the
+ * thread is ignored. The answer is written into the same `humanQA` entry the app's own question board writes
+ * (`a`, `answeredAt`), so the card, the board and the Slack thread hold one answer.
  *
  * Every write goes through updateTaskLedgerFile, under the ledger's lock and folded over the cards on disk
  * by mergeTaskLedger, and is decided against the ledger as it is under that lock: an ask that was answered or
@@ -14,7 +14,9 @@
  * commits, and nothing here talks to Slack except through the client it is given.
  *
  * The thread an ask was posted in is recorded on its entry (`slack: { channel, ts }`). That is how a later
- * pass finds it again, and how the app's own Slack listener knows to leave replies in it alone.
+ * pass finds it again, and how the app's own Slack listener knows to leave replies in it alone. Anything that
+ * can write the ledger can write that field, so a recorded thread is read only when it is in the configured
+ * channel, no other entry names it, and its first message was posted by this bot for this card.
  */
 import { readFileSync } from 'node:fs';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
@@ -44,10 +46,14 @@ export interface SlackThreadMessage {
   bot_id?: string;
   subtype?: string;
   text?: string;
+  /** Present when the message was edited; its text is then the edited text, and the original is gone. */
+  edited?: unknown;
 }
 
-/** The three Slack Web API calls the service makes. Each resolves; a failure is `ok: false`. */
+/** The Slack Web API calls the service makes. Each resolves; a failure is `ok: false`. */
 export interface DecisionsSlack {
+  /** This token's bot id (auth.test). */
+  whoami(): Promise<{ ok: true; botId: string } | { ok: false; error: string }>;
   post(channel: string, text: string): Promise<{ ok: true; ts: string } | { ok: false; error: string }>;
   reply(channel: string, threadTs: string, text: string): Promise<{ ok: boolean; error?: string }>;
   replies(channel: string, threadTs: string): Promise<{ ok: true; messages: SlackThreadMessage[] } | { ok: false; error: string }>;
@@ -124,6 +130,20 @@ export function decisionThreadKeys(tasks: unknown): Set<string> {
   return keys;
 }
 
+/** How many entries, answered or not, name each thread (`channel:ts`). */
+function threadCounts(tasks: unknown): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (!Array.isArray(tasks)) return counts;
+  for (const card of tasks) {
+    if (!isObject(card) || !Array.isArray(card.humanQA)) continue;
+    for (const entry of card.humanQA) {
+      const t = isObject(entry) ? threadOf(entry) : undefined;
+      if (t) counts.set(`${t.channel}:${t.ts}`, (counts.get(`${t.channel}:${t.ts}`) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 /** True when `threadTs` in `channel` is a thread an ask was posted in, by the ledger at `ledgerPath`. An unreadable ledger is no thread. */
 export function isDecisionThread(ledgerPath: string, channel: string, threadTs: string): boolean {
   try {
@@ -134,12 +154,33 @@ export function isDecisionThread(ledgerPath: string, channel: string, threadTs: 
   }
 }
 
-/** The options an ask offers: its numbered lines ("1. …" or "1) …"), or else its bulleted lines. */
-export function askOptions(q: string): string[] {
+/**
+ * How an ask may be answered with a number.
+ *
+ * - `numbered`: the ask has exactly one numbered list ("5. …" or "5) …"), its items on consecutive lines (blank
+ *   lines between them allowed), labelled with consecutive numbers. A reply is matched to the PRINTED label.
+ * - `words`: numbered lines that are not one such list (two lists, a gap, a repeated label), or a bulleted list,
+ *   whose lines may be context as much as options. A bare number is not read as an option.
+ * - `none`: no list. A reply is the answer as written, a number included.
+ */
+export type AskMenu =
+  | { kind: 'numbered'; options: Map<number, string>; first: number; last: number }
+  | { kind: 'words'; why: 'not-one-list' | 'bullets' }
+  | { kind: 'none' };
+
+export function askMenu(q: string): AskMenu {
   const lines = q.split('\n');
-  const numbered = lines.map((l) => /^\s*\d+[.)]\s+(.+?)\s*$/.exec(l)?.[1]).filter((s): s is string => !!s);
-  if (numbered.length) return numbered;
-  return lines.map((l) => /^\s*[-*•]\s+(.+?)\s*$/.exec(l)?.[1]).filter((s): s is string => !!s);
+  const items: Array<{ line: number; label: number; text: string }> = [];
+  lines.forEach((l, line) => {
+    const m = /^\s*(\d+)[.)]\s+(.+?)\s*$/.exec(l);
+    if (m) items.push({ line, label: Number(m[1]), text: m[2] });
+  });
+  if (!items.length) return lines.some((l) => /^\s*[-*•]\s+\S/.test(l)) ? { kind: 'words', why: 'bullets' } : { kind: 'none' };
+  for (let i = 1; i < items.length; i++) {
+    if (items[i].label !== items[i - 1].label + 1) return { kind: 'words', why: 'not-one-list' };
+    for (let l = items[i - 1].line + 1; l < items[i].line; l++) if (lines[l].trim()) return { kind: 'words', why: 'not-one-list' };
+  }
+  return { kind: 'numbered', options: new Map(items.map((it) => [it.label, it.text])), first: items[0].label, last: items[items.length - 1].label };
 }
 
 /** Slack's three reserved characters, escaped as its message format requires. */
@@ -147,32 +188,44 @@ function slackEscape(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-/** The Slack message for an ask: the card, the question with Markdown bold turned into Slack's, its options numbered, and how to answer. */
+/** A message's text as the operator typed it: Slack sends its three reserved characters escaped. */
+export function slackUnescape(text: string): string {
+  return text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+/** The tag every posted ask carries, naming its card; a thread's first message must hold it. */
+const cardTag = (cardId: string): string => `(\`${slackEscape(cardId)}\`)`;
+
+/** The Slack message for an ask: the card, the question with Markdown bold turned into Slack's, and how to answer. */
 export function decisionMessage(ask: OpenAsk, userId: string): string {
-  const options = askOptions(ask.q);
-  const hasNumbers = options.length > 0 && /^\s*\d+[.)]\s/m.test(ask.q);
+  const menu = askMenu(ask.q);
   const body = slackEscape(ask.q).replace(/\*\*(.+?)\*\*/g, '*$1*');
-  const parts = [`*Decision needed* on ${slackEscape(ask.title)} (\`${slackEscape(ask.cardId)}\`)`, body];
-  if (options.length && !hasNumbers) parts.push(options.map((o, i) => `${i + 1}. ${slackEscape(o)}`).join('\n'));
-  parts.push(options.length
-    ? `Reply in this thread with a number from 1 to ${options.length}, or with your own answer. Only <@${userId}>'s reply is taken.`
-    : `Reply in this thread with your answer. Only <@${userId}>'s reply is taken.`);
-  return parts.join('\n\n');
+  const how = menu.kind === 'numbered'
+    ? `Reply in this thread with the number of an option (${menu.first} to ${menu.last}), or with your own answer.`
+    : menu.kind === 'words'
+      ? 'Reply in this thread in words: numbers are not read as options for this question.'
+      : 'Reply in this thread with your answer.';
+  return [`*Decision needed* on ${slackEscape(ask.title)} ${cardTag(ask.cardId)}`, body,
+    `${how} Only <@${userId}>'s new replies are taken; edits are not read.`].join('\n\n');
 }
 
 /**
- * The answer a reply gives, or null when it gives none. A bare number ("2", "2.", "2)") picks that option and
- * is recorded as "2. <option>"; a number with no such option gives none. Anything else is the answer as written.
+ * What a reply (as the operator typed it) gives: an answer, or a reason it gives none. A bare number ("6", "6.",
+ * "6)") picks the option printed with that label, recorded as "6. <option>"; on an ask with no single numbered
+ * list it is refused, and on an ask with no list at all it is the answer as written. Anything else is the answer.
  */
-export function answerFromReply(text: string, options: string[]): string | null {
+export function answerFromReply(text: string, menu: AskMenu): { answer: string } | { refused: string } | null {
   const t = text.trim();
   if (!t) return null;
   const n = /^(\d+)\s*[.)]?$/.exec(t);
-  if (n && options.length) {
-    const i = Number(n[1]);
-    return i >= 1 && i <= options.length ? `${i}. ${options[i - 1]}` : null;
+  if (n && menu.kind === 'numbered') {
+    const option = menu.options.get(Number(n[1]));
+    return option !== undefined
+      ? { answer: `${n[1]}. ${option}` }
+      : { refused: `There is no option ${n[1]}. Reply with a number from ${menu.first} to ${menu.last}, or with your own answer.` };
   }
-  return t;
+  if (n && menu.kind === 'words') return { refused: 'Numbers are not read as options for this question. Reply in words.' };
+  return { answer: t };
 }
 
 /** The terminal banner: one line saying how many decisions wait, then one per ask. Empty when none does. */
@@ -205,16 +258,24 @@ function withEntry(cards: unknown[], at: { cardIndex: number; card: Card; list: 
   return next;
 }
 
-export type RecordOutcome = 'recorded' | 'already-answered' | 'gone';
+export type RecordOutcome = 'recorded' | 'already-answered' | 'gone' | 'other-thread';
 
-/** Writes `answer` into the ask's entry, unless under the lock it is answered or dismissed already, or no longer there. */
-export function recordAnswer(ledgerPath: string, ask: OpenAsk, answer: string, now: Date, options: TaskLedgerFileOptions = {}): { outcome: RecordOutcome; existing?: string } {
+/**
+ * Writes `answer`, taken from `thread`, into the ask's entry. Under the lock the entry must still be there,
+ * still name that thread, and be the only entry that does; and it must not be answered or dismissed already.
+ */
+export function recordAnswer(ledgerPath: string, ask: OpenAsk, thread: DecisionThread, answer: string, now: Date, options: TaskLedgerFileOptions = {}): { outcome: RecordOutcome; existing?: string } {
   let result: { outcome: RecordOutcome; existing?: string } = { outcome: 'gone' };
   updateTaskLedgerFile(ledgerPath, (cards) => {
     const at = locate(cards, ask);
     if (!at) { result = { outcome: 'gone' }; return null; }
     if (nonEmpty(at.entry.a) || at.entry.dismissedAt) {
       result = { outcome: 'already-answered', ...(nonEmpty(at.entry.a) ? { existing: at.entry.a as string } : {}) };
+      return null;
+    }
+    const named = threadOf(at.entry);
+    if (!named || named.channel !== thread.channel || named.ts !== thread.ts || threadCounts(cards).get(`${thread.channel}:${thread.ts}`) !== 1) {
+      result = { outcome: 'other-thread' };
       return null;
     }
     result = { outcome: 'recorded' };
@@ -262,8 +323,11 @@ const askKey = (a: OpenAsk): string => `${a.cardId}#${a.index}#${a.askedAt ?? ''
 export class DecisionsService {
   /** Asks posted whose thread is not yet written to the ledger, so a failed write is retried, not reposted. */
   private readonly posted = new Map<string, DecisionThread>();
-  /** Replies already handled without an answer (a number with no option), so each is answered once. */
-  private readonly refused = new Set<string>();
+  /** Replies already answered without being taken (a refused number, an edit), so each is answered once. */
+  private readonly handled = new Set<string>();
+  /** Recorded threads already reported as not trusted, so each is reported once. */
+  private readonly distrusted = new Set<string>();
+  private botId: string | null = null;
 
   constructor(private readonly opts: DecisionsOptions) {}
 
@@ -276,17 +340,31 @@ export class DecisionsService {
     const report: DecisionsPassReport = { open: 0, posted: 0, answered: 0, errors: [] };
     const now = this.opts.now ?? (() => new Date());
     let asks: OpenAsk[];
+    let counts: Map<string, number>;
     try {
       const ledger = JSON.parse(readFileSync(this.opts.ledgerPath, 'utf8')) as unknown;
-      asks = openAsks(isObject(ledger) ? ledger.tasks : []);
+      const tasks = isObject(ledger) ? ledger.tasks : [];
+      asks = openAsks(tasks);
+      counts = threadCounts(tasks);
     } catch (e) {
       report.errors.push(`ledger unreadable: ${(e as Error).message}`);
       return report;
     }
     report.open = asks.length;
+    if (!this.botId) {
+      const me = await this.opts.slack.whoami();
+      if (!me.ok) { report.errors.push(`auth.test: ${me.error}`); return report; }
+      this.botId = me.botId;
+    }
     for (const ask of asks) {
       try {
-        let thread = ask.slack ?? this.posted.get(askKey(ask));
+        if (ask.slack) {
+          const key = `${ask.slack.channel}:${ask.slack.ts}`;
+          if (ask.slack.channel !== this.opts.channel || counts.get(key) !== 1) { this.distrust(ask, 'the thread is in another channel, or more than one entry names it', report); continue; }
+          if (await this.takeReply(ask as OpenAsk & { slack: DecisionThread }, now(), report)) report.answered++;
+          continue;
+        }
+        let thread = this.posted.get(askKey(ask));
         if (!thread) {
           const r = await this.opts.slack.post(this.opts.channel, decisionMessage(ask, this.opts.userId));
           if (!r.ok) { report.errors.push(`post ${ask.cardId}: ${r.error}`); continue; }
@@ -295,11 +373,9 @@ export class DecisionsService {
           report.posted++;
           this.log({ event: 'posted', card: ask.cardId, ts: r.ts });
         }
-        if (!ask.slack) {
-          recordThread(this.opts.ledgerPath, ask, thread, this.opts.ledger);
-          this.posted.delete(askKey(ask));
-        }
-        if (await this.takeReply({ ...ask, slack: thread }, now(), report)) report.answered++;
+        recordThread(this.opts.ledgerPath, ask, thread, this.opts.ledger);
+        this.posted.delete(askKey(ask));
+        // Its replies are read from the next pass on, once the ledger says the thread is this entry's alone.
       } catch (e) {
         report.errors.push(`${ask.cardId}: ${(e as Error).message}`);
       }
@@ -308,26 +384,45 @@ export class DecisionsService {
     return report;
   }
 
+  private distrust(ask: OpenAsk, why: string, report: DecisionsPassReport): void {
+    const key = `${askKey(ask)}@${ask.slack?.channel}:${ask.slack?.ts}`;
+    if (this.distrusted.has(key)) return;
+    this.distrusted.add(key);
+    report.errors.push(`${ask.cardId}: recorded thread not used: ${why}`);
+    this.log({ event: 'thread-not-trusted', card: ask.cardId, why });
+  }
+
+  private async note(channel: string, ts: string, reply: string, text: string): Promise<void> {
+    this.handled.add(reply);
+    await this.opts.slack.reply(channel, ts, text);
+  }
+
   private async takeReply(ask: OpenAsk & { slack: DecisionThread }, now: Date, report: DecisionsPassReport): Promise<boolean> {
     const { channel, ts } = ask.slack;
     const r = await this.opts.slack.replies(channel, ts);
     if (!r.ok) { report.errors.push(`replies ${ask.cardId}: ${r.error}`); return false; }
-    const options = askOptions(ask.q);
+    const root = r.messages.find((m) => m.ts === ts);
+    if (!root || root.bot_id !== this.botId || !(root.text ?? '').includes(cardTag(ask.cardId))) {
+      this.distrust(ask, 'its first message was not posted by this bot for this card', report);
+      return false;
+    }
+    const menu = askMenu(ask.q);
     const theirs = r.messages
-      .filter((m) => m.ts !== ts && m.user === this.opts.userId && !m.bot_id && !m.subtype && !this.refused.has(m.ts))
+      .filter((m) => m.ts !== ts && m.user === this.opts.userId && !m.bot_id && (!m.subtype || m.subtype === 'thread_broadcast') && !this.handled.has(m.ts))
       .sort((a, b) => Number(a.ts) - Number(b.ts));
     for (const m of theirs) {
-      const answer = answerFromReply(m.text ?? '', options);
-      if (answer === null) {
-        this.refused.add(m.ts);
-        await this.opts.slack.reply(channel, ts, `There is no option ${slackEscape((m.text ?? '').trim())}. Reply with a number from 1 to ${options.length}, or with your own answer.`);
+      if (m.edited !== undefined) {
+        await this.note(channel, ts, m.ts, 'Edited replies are not read. Send your answer as a new reply.');
         continue;
       }
-      const { outcome, existing } = recordAnswer(this.opts.ledgerPath, ask, answer, now, this.opts.ledger);
+      const taken = answerFromReply(slackUnescape(m.text ?? ''), menu);
+      if (taken === null) continue;
+      if ('refused' in taken) { await this.note(channel, ts, m.ts, slackEscape(taken.refused)); continue; }
+      const { outcome, existing } = recordAnswer(this.opts.ledgerPath, ask, ask.slack, taken.answer, now, this.opts.ledger);
       this.log({ event: 'reply', card: ask.cardId, outcome });
       if (outcome === 'recorded') {
-        await this.opts.slack.reply(channel, ts, `Recorded: ${slackEscape(answer)}`);
-        try { this.opts.onAnswered?.(ask, answer); } catch { /* the answer is written; telling others is best-effort */ }
+        try { this.opts.onAnswered?.(ask, taken.answer); } catch { /* the answer is written; telling others is best-effort */ }
+        await this.opts.slack.reply(channel, ts, `Recorded: ${slackEscape(taken.answer)}`);
         return true;
       }
       if (outcome === 'already-answered') {
@@ -335,6 +430,7 @@ export class DecisionsService {
           ? `This was already answered, so your reply was not recorded. The answer is: ${slackEscape(existing)}`
           : 'This question was dismissed, so your reply was not recorded.');
       }
+      if (outcome === 'other-thread') this.distrust(ask, 'the entry no longer names this thread alone', report);
       return false;
     }
     return false;
@@ -366,6 +462,10 @@ export function slackWebApi(token: string, timeoutMs = 10_000, request: (o: Requ
   });
   const err = (j: Record<string, unknown>): string => (typeof j.error === 'string' ? j.error : 'unknown error');
   return {
+    async whoami() {
+      const j = await call('POST', '/api/auth.test');
+      return j.ok === true && typeof j.bot_id === 'string' && j.bot_id ? { ok: true, botId: j.bot_id } : { ok: false, error: j.ok === true ? 'not a bot token' : err(j) };
+    },
     async post(channel, text) {
       const j = await call('POST', '/api/chat.postMessage', JSON.stringify({ channel, text, unfurl_links: false, unfurl_media: false }));
       return j.ok === true && typeof j.ts === 'string' ? { ok: true, ts: j.ts } : { ok: false, error: err(j) };

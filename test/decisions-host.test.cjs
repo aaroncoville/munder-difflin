@@ -19,15 +19,15 @@ function hiveLedger(t) {
   return file;
 }
 
-function host(t, settings, token = 'xoxb-fake') {
+function host(t, settings, token = 'xoxb-fake', ledgerPath = hiveLedger(t)) {
   const calls = { token: 0, slack: 0, posts: 0 };
   const h = new H.DecisionsHost({
     settings: () => settings,
-    ledgerPath: () => hiveLedger(t),
+    ledgerPath: () => ledgerPath,
     readToken: async () => { calls.token++; return token; },
     makeSlack: () => {
       calls.slack++;
-      return { post: async () => { calls.posts++; return { ok: true, ts: '1.1' }; }, reply: async () => ({ ok: true }), replies: async () => ({ ok: true, messages: [] }) };
+      return { whoami: async () => ({ ok: true, botId: 'B1' }), post: async () => { calls.posts++; return { ok: true, ts: '1.1' }; }, reply: async () => ({ ok: true }), replies: async () => ({ ok: true, messages: [] }) };
     },
     intervalMs: 60_000,
   });
