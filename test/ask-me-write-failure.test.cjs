@@ -27,7 +27,7 @@ function fakeBridge({ tasks, patched }) {
   global.window = {
     cth: {
       hiveTasks: async () => ({ tasks }),
-      hivePatchTask: async (id, patch) => { calls.patches.push({ id, patch }); return patched; },
+      hiveSettleAsk: async (id, ref, action) => { calls.patches.push({ id, ref, action }); return patched; },
       hiveSend: async (msg) => { calls.sends.push(msg); return { ok: true }; }
     }
   };
@@ -102,7 +102,7 @@ test('a dismissal that works after one that failed clears the failure line', asy
   view.render();
   assert.ok(shown(view.tree).includes(BUSY), 'the first dismissal failed and said so');
 
-  global.window.cth.hivePatchTask = async () => ({ ok: true });
+  global.window.cth.hiveSettleAsk = async () => ({ ok: true });
   await dismissButton().props.onClick();
   await settle();
   view.render();

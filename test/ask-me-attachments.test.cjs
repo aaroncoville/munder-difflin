@@ -50,7 +50,7 @@ function fakeBridge({ tasks, stored }) {
         calls.attach.push({ taskId, bytes });
         return stored;
       },
-      hivePatchTask: async (id, patch) => { calls.patches.push({ id, patch }); return { ok: true }; },
+      hiveSettleAsk: async (id, ref, action) => { calls.patches.push({ id, ref, action }); return { ok: true }; },
       hiveSend: async (msg) => { calls.sends.push(msg); return { ok: true }; }
     }
   };
@@ -140,7 +140,7 @@ test('the answer sent to the card AND to the agent both carry the image path', a
 
   const expected = `looks like this\n\nAttached images:\n- ${path}`;
   assert.equal(calls.patches.length, 1);
-  assert.equal(calls.patches[0].patch.humanQA[0].a, expected, 'the card must document the images');
+  assert.equal(calls.patches[0].action.answer, expected, 'the card must document the images');
   assert.equal(calls.sends.length, 1);
   assert.ok(
     calls.sends[0].body.includes(expected),
@@ -184,7 +184,7 @@ test('an image on its own is a complete answer', async () => {
   assert.equal(send.props.disabled, false, 'an attached image should be sendable on its own');
   send.props.onClick();
   await settle();
-  assert.equal(calls.patches[0].patch.humanQA[0].a, `\n\nAttached images:\n- ${path}`);
+  assert.equal(calls.patches[0].action.answer, `\n\nAttached images:\n- ${path}`);
 });
 
 /**
@@ -207,7 +207,7 @@ test('an attachment still in flight at send time is waited for, not dropped', as
     cth: {
       hiveTasks: async () => ({ tasks: [task('T-5')] }),
       askAttachImage: async (taskId, bytes) => { calls.attach.push({ taskId, bytes }); return inFlight; },
-      hivePatchTask: async (id, patch) => { calls.patches.push({ id, patch }); return { ok: true }; },
+      hiveSettleAsk: async (id, ref, action) => { calls.patches.push({ id, ref, action }); return { ok: true }; },
       hiveSend: async (msg) => { calls.sends.push(msg); return { ok: true }; }
     }
   };
@@ -235,7 +235,7 @@ test('an attachment still in flight at send time is waited for, not dropped', as
 
   const expected = `here you go\n\nAttached images:\n- ${path}`;
   assert.equal(calls.patches.length, 1, 'the answer is sent once the image has landed');
-  assert.equal(calls.patches[0].patch.humanQA[0].a, expected, 'the card must carry the image that was still uploading');
+  assert.equal(calls.patches[0].action.answer, expected, 'the card must carry the image that was still uploading');
   assert.ok(calls.sends[0].body.includes(expected), 'so must the message to the agent');
 });
 
@@ -267,7 +267,7 @@ test('an in-flight attachment that comes back REFUSED releases the card instead 
         if (calls.attach.length > 1) return answer;
         return new Promise((resolve) => { settleAttach = () => resolve(answer); });
       },
-      hivePatchTask: async (id, patch) => { calls.patches.push({ id, patch }); return { ok: true }; },
+      hiveSettleAsk: async (id, ref, action) => { calls.patches.push({ id, ref, action }); return { ok: true }; },
       hiveSend: async (msg) => { calls.sends.push(msg); return { ok: true }; }
     }
   };
@@ -306,5 +306,5 @@ test('an in-flight attachment that comes back REFUSED releases the card instead 
   await settle(); await settle();
 
   assert.equal(calls.patches.length, 1, 'the next valid answer must send — the card was wedged if it does not');
-  assert.equal(calls.patches[0].patch.humanQA[0].a, `sorry, here it is\n\nAttached images:\n- ${path}`);
+  assert.equal(calls.patches[0].action.answer, `sorry, here it is\n\nAttached images:\n- ${path}`);
 });

@@ -1119,6 +1119,14 @@ const api = {
     id: string,
     patch: Partial<Omit<HiveTask, 'id'>>
   ): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('hive:patchTask', id, patch),
+  /** Answer or dismiss one ask on a card, named by its place in the card's list, its question and its time,
+   *  changing only that entry. */
+  hiveSettleAsk: (
+    id: string,
+    ref: { index: number; q: string; askedAt?: string },
+    action: { answer: string } | { dismiss: true }
+  ): Promise<{ ok: boolean; error?: string; outcome?: 'already-answered' | 'gone' }> =>
+    ipcRenderer.invoke('hive:settleAsk', id, ref, action),
   /** Atomically remove one named card from the latest main-process ledger. */
   hiveDeleteTask: (id: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:deleteTask', id),

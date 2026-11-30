@@ -111,7 +111,9 @@ test('renderer task actions never send a whole stale ledger back to main', () =>
   assert.match(realtimeActions, /hiveAddTask\s*\(/);
   assert.match(realtimeActions, /hivePatchTask\s*\(/);
   assert.match(realtimeActions, /hiveDeleteTask\s*\(/);
-  assert.match(sources[0], /hivePatchTask\s*\(/);
+  // The board changes one ask at a time; a whole humanQA list from its copy would undo another writer's change.
+  assert.match(sources[0], /hiveSettleAsk\s*\(/);
+  assert.doesNotMatch(sources[0], /hivePatchTask\s*\(/);
   assert.match(sources[1], /hivePatchTask\s*\(/);
   assert.match(sources[2], /hiveDeleteTask\s*\(/);
   assert.match(sources[3], /hiveAddTask\s*\(/);
