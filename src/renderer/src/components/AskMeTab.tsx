@@ -207,10 +207,9 @@ export function AskMeTab() {
         );
         return { ...t, humanQA: qa };
       });
-      const updated = next.find((candidate) => candidate.id === task.id);
-      const result = updated
-        ? await window.cth.hivePatchTask(task.id, { humanQA: updated.humanQA })
-        : { ok: false };
+      // Only this one entry is written, so an answer given in Slack to another ask on the card, or the thread
+      // this ask was posted in, is not overwritten by this view's older copy of the list.
+      const result = await window.cth.hiveSettleAsk(task.id, { q: open.q, askedAt: open.askedAt }, { answer });
       if (!result.ok) {
         // Nothing was written, so nothing is announced; the draft and images stay in the box.
         setNotifyError(translate('askMe.answerNotSaved', {
@@ -271,10 +270,7 @@ export function AskMeTab() {
     });
     setTasks(next); // optimistic — the card disappears immediately
     try {
-      const updated = next.find((candidate) => candidate.id === task.id);
-      const result = updated
-        ? await window.cth.hivePatchTask(task.id, { humanQA: updated.humanQA })
-        : { ok: false };
+      const result = await window.cth.hiveSettleAsk(task.id, { q: open.q, askedAt: open.askedAt }, { dismiss: true });
       if (!result.ok) {
         setTasks(tasks); // restore on failure so the user can retry
         setNotifyError(translate('askMe.dismissNotSaved', { title: task.title, error: result.error ?? translate('askMe.cardChangedBeforeDismissal') }));

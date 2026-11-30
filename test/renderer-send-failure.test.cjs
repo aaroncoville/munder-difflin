@@ -95,7 +95,7 @@ async function answer(hiveSend) {
   const patches = [];
   global.window = { cth: {
     hiveTasks: async () => ({ tasks: [card] }),
-    hivePatchTask: async (id, patch) => { patches.push({ id, patch }); return { ok: true }; },
+    hiveSettleAsk: async (id, ref, action) => { patches.push({ id, ref, action }); return { ok: true }; },
     hiveSend
   } };
   const view = mount(AskMeTab, {});

@@ -3938,7 +3938,27 @@ ipcMain.handle('hive:patchTask', async (_evt, id: unknown, patch: unknown) => {
     return { ok: false, error: 'invalid task patch' };
   }
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
+  // A whole humanQA list from the renderer is a copy that may predate another writer's change to an entry
+  // (an answer from Slack, the thread an ask was posted in); writing it back would undo that. Asks change one
+  // at a time, through hive:settleAsk.
+  if (Object.hasOwn(patch, 'humanQA')) return { ok: false, error: 'humanQA is changed one ask at a time' };
   return taskWrites('patchTask', () => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>));
+});
+ipcMain.handle('hive:settleAsk', async (_evt, id: unknown, ref: unknown, action: unknown) => {
+  if (typeof id !== 'string' || !id || !ref || typeof ref !== 'object' || !action || typeof action !== 'object') {
+    return { ok: false, error: 'invalid ask' };
+  }
+  const { q, askedAt } = ref as { q?: unknown; askedAt?: unknown };
+  const { answer, dismiss } = action as { answer?: unknown; dismiss?: unknown };
+  if (typeof q !== 'string' || (askedAt !== undefined && typeof askedAt !== 'string')) return { ok: false, error: 'invalid ask' };
+  if (!(typeof answer === 'string' && answer.trim()) && dismiss !== true) return { ok: false, error: 'invalid ask' };
+  if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
+  const now = new Date().toISOString();
+  const fields = typeof answer === 'string' && answer.trim() ? { a: answer, answeredAt: now } : { dismissedAt: now };
+  let outcome = 'gone' as ReturnType<typeof hive.settleAsk>;
+  const written = await taskWrites('settleAsk', () => { outcome = hive.settleAsk(id, { q, askedAt: askedAt as string | undefined }, fields); return outcome === 'settled'; });
+  // Not written because another writer answered or dismissed the ask first, or it is gone: say which.
+  return written.ok || outcome === 'settled' ? written : { ok: false, outcome };
 });
 ipcMain.handle('hive:deleteTask', async (_evt, id: unknown) => {
   if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid task id' };

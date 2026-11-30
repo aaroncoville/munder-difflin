@@ -59,6 +59,7 @@ import { MCP_CATALOG } from '../shared/mcpCatalog';
 import { selectBroadcastTargets } from '../shared/broadcast';
 import { preferredAgentRole } from '../shared/agentRole';
 import { updateTaskLedgerFile } from '../core/taskLedgerFile';
+import { settleAsk, type AskRef } from '../core/decisions';
 import { appendCostLedgerRows } from '../core/costLedgerFile';
 import { defaultStartTime } from '../core/fileLock';
 import { CostLedgerQueue } from '../core/costLedgerQueue';
@@ -3260,6 +3261,20 @@ export class HiveManager {
       next[index] = { ...tasks[index], ...patch, id };
       return next;
     });
+  }
+
+  /** Answer or dismiss one ask on card `id`, matched by its question and time, against the latest on-disk
+   *  ledger. Only that entry changes, and only by `fields`: every other entry, and any field of that entry the
+   *  board does not know (a Slack thread an ask was posted in), is kept. An ask answered or dismissed by
+   *  another writer first is left as that writer left it. */
+  settleAsk(id: string, ref: AskRef, fields: { a: string; answeredAt: string } | { dismissedAt: string }): 'settled' | 'already-answered' | 'gone' {
+    let outcome: 'settled' | 'already-answered' | 'gone' = 'gone';
+    this.updateTasks((tasks) => {
+      const r = settleAsk(tasks, id, ref, fields);
+      outcome = r.outcome;
+      return r.next as HiveTask[] | null;
+    });
+    return outcome;
   }
 
   /** Delete only the named card from the latest on-disk ledger. */

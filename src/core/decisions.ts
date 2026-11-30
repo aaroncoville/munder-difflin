@@ -235,6 +235,28 @@ export function recordThread(ledgerPath: string, ask: OpenAsk, thread: DecisionT
   return wrote;
 }
 
+/** Names one ask on a card the way the board knows it: its question and when it was asked. */
+export interface AskRef {
+  q: string;
+  askedAt?: string;
+}
+
+/**
+ * Answers or dismisses one ask in `cards`, for a writer holding the ledger lock: the first open entry on card
+ * `cardId` with the same question and time gets `fields` spread over it, and every other entry, and every other
+ * field of that one (a recorded Slack thread, say), is left as it is. Returns the new cards, or null with why
+ * nothing was written: the ask is answered or dismissed already, or there is no such ask.
+ */
+export function settleAsk(cards: unknown[], cardId: string, ref: AskRef, fields: { a: string; answeredAt: string } | { dismissedAt: string }): { next: unknown[] | null; outcome: 'settled' | 'already-answered' | 'gone' } {
+  const cardIndex = cards.findIndex((c) => isObject(c) && c.id === cardId);
+  const card = cardIndex >= 0 ? (cards[cardIndex] as Card) : null;
+  if (!card || !Array.isArray(card.humanQA)) return { next: null, outcome: 'gone' };
+  const same = (e: unknown): e is Entry => isObject(e) && e.q === ref.q && e.askedAt === ref.askedAt;
+  const index = card.humanQA.findIndex((e) => same(e) && !nonEmpty(e.a) && !e.dismissedAt);
+  if (index < 0) return { next: null, outcome: card.humanQA.some(same) ? 'already-answered' : 'gone' };
+  return { next: withEntry(cards, { cardIndex, card, list: card.humanQA }, index, { ...(card.humanQA[index] as Entry), ...fields }), outcome: 'settled' };
+}
+
 const askKey = (a: OpenAsk): string => `${a.cardId}#${a.index}#${a.askedAt ?? ''}`;
 
 export class DecisionsService {
