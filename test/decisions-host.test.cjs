@@ -241,3 +241,66 @@ test('a stop() while start() waits on a busy pass cancels it', async (t) => {
   assert.equal(await starting, 'stopped');
   assert.equal(calls.slack, 1);
 });
+
+// ---- while stop() drains a pass, the listener still leaves decision threads alone ----
+
+/**
+ * A running host whose first pass has posted an ask in thread C:1.1, and whose next pass is held in its Slack
+ * replies call; and the app's real Slack listener, asking the host which threads to skip.
+ */
+async function drainingHost(t, stopBoundMs) {
+  const { createHmac } = require('node:crypto');
+  const { SlackWebhookServer } = loadTs('src/main/slack.ts');
+  const SECRET = 'test-signing-secret';
+  const ledger = hiveLedger(t);
+  let hold = null;
+  let release = () => {};
+  let held = 0;
+  const h = new H.DecisionsHost({
+    settings: () => ({ decisionsEnabled: true, decisionsSlackChannel: 'C', decisionsSlackUserId: 'U' }),
+    ledgerPath: () => ledger,
+    dataDir: () => path.dirname(ledger),
+    readToken: async () => 'xoxb-fake',
+    makeSlack: () => ({
+      whoami: async () => ({ ok: true, botId: 'B1' }),
+      post: async () => ({ ok: true, ts: '1.1' }),
+      reply: async () => ({ ok: true }),
+      replies: async () => { if (hold) { held++; await hold; } return { ok: true, messages: [] }; },
+    }),
+    intervalMs: 60_000,
+    stopBoundMs,
+  });
+  t.after(() => { release(); return h.stop(); });
+  const got = [];
+  const server = new SlackWebhookServer({ port: 0, signingSecret: SECRET, onMessage: (m) => { got.push(m.thread_ts); }, skipThread: (c, ts) => h.skipsThread(c, ts) });
+  const deliverMention = () => {
+    const body = JSON.stringify({ type: 'event_callback', authorizations: [{ user_id: 'UBOT' }], event: { type: 'app_mention', channel: 'C', ts: '1.2', thread_ts: '1.1', text: '<@UBOT> 2', user: 'U' } });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = `v0=${createHmac('sha256', SECRET).update(`v0:${ts}:${body}`).digest('hex')}`;
+    server.handleBody({ headers: { 'x-slack-signature': sig, 'x-slack-request-timestamp': ts } }, { writeHead: () => {}, end: () => {} }, body);
+  };
+  await h.start();
+  await until(() => !h.running);
+  assert.equal(h.skipsThread('C', '1.1'), true, 'the first pass posted the ask in thread 1.1');
+  hold = new Promise((r) => { release = r; });
+  void h.tick();
+  await until(() => held === 1);
+  return { h, got, deliverMention, release: () => release() };
+}
+
+test('a signed mention in a decision thread that arrives while stop() drains a pass is still skipped', async (t) => {
+  const { h, got, deliverMention, release } = await drainingHost(t, 5_000);
+  const stopping = h.stop();
+  deliverMention();
+  assert.deepEqual(got, [], 'skipped while the pass drains');
+  release();
+  assert.equal(await stopping, true);
+  assert.equal(h.skipsThread('C', '1.1'), false, 'the service is off once the stop has finished');
+});
+
+test('when stop() gives up at its bound, it stops skipping threads', async (t) => {
+  const { h } = await drainingHost(t, 50);
+  assert.equal(await h.stop(), false);
+  assert.equal(h.running, true);
+  assert.equal(h.skipsThread('C', '1.1'), false);
+});

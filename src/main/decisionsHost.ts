@@ -51,6 +51,8 @@ export class DecisionsHost {
   /** The pass in progress, if any. */
   private current: Promise<void> | null = null;
   private service: DecisionsService | null = null;
+  /** The service a stop() is draining: it runs no pass, but still tells the listener which threads are its own. */
+  private draining: DecisionsService | null = null;
   /** Bumped by every stop(). A start() that sees it change while it awaits drops what it was starting. */
   private generation = 0;
 
@@ -92,9 +94,9 @@ export class DecisionsHost {
     return this.say('running');
   }
 
-  /** True for a thread the running service has verified as its own; false while it is off. */
+  /** True for a thread the running service, or the one being stopped, has verified as its own; false while it is off. */
   skipsThread(channel: string, threadTs: string): boolean {
-    return this.service?.skipsThread(channel, threadTs) ?? false;
+    return (this.service ?? this.draining)?.skipsThread(channel, threadTs) ?? false;
   }
 
   /**
@@ -107,15 +109,19 @@ export class DecisionsHost {
     this.generation++;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    // Until the pass has drained (or the bound runs out), replies in the service's threads are still its own.
+    const draining = this.service ?? this.draining;
+    this.draining = draining;
     this.service = null;
     const current = this.current;
-    if (!current) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const bound = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), boundMs); });
     try {
+      if (!current) return true;
+      const bound = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), boundMs); });
       return await Promise.race([current.then(() => true, () => true), bound]);
     } finally {
       clearTimeout(timer);
+      if (this.draining === draining) this.draining = null;
     }
   }
 
