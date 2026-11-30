@@ -62,6 +62,8 @@ import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from '../core/transcript';
 import { listIssues, listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
+import { DecisionsHost } from './decisionsHost';
+import { isDecisionThread, slackWebApi } from '../core/decisions';
 import {
   WebhookServer,
   type WebhookDispatch, type WebhookEndpointRef, type WebhookInbound, type WebhookTaskStatus
@@ -1617,6 +1619,33 @@ function liveWebContents(): Electron.WebContents | null {
 // ─── Slack webhook server (Slack message → Michael's queue) ──────────────────
 /** The running Slack ingestion server, or null when disabled/stopped. */
 let slackServer: SlackWebhookServer | null = null;
+/** Posts the operator's open questions to Slack and takes answers from their threads; off unless
+ *  `decisionsEnabled`, and inert without its own bot token in the keychain. An answer is recorded on the card
+ *  by the service, and god is told the same way as for an answer given on the ASK ME board. */
+const decisionsHost = new DecisionsHost({
+  settings: () => readConfig(),
+  ledgerPath: () => { const root = hive.root(); return root ? join(root, 'tasks.json') : null; },
+  makeSlack: (token) => slackWebApi(token),
+  log: (event) => { if (hive.root()) hive.appendLog(event); },
+  onAnswered: (ask, answer) => {
+    // The answer is already on the card; a failed message is logged, and god still sees it there.
+    try {
+      hive.send({
+        to: 'god',
+        act: 'inform',
+        subject: `HUMAN ANSWER on task "${ask.title}"`,
+        body: [
+          `The human answered the open question on task ${ask.cardId} ("${ask.title}") in Slack:`,
+          `Q: ${ask.q}`,
+          `A: ${answer}`,
+          'The answer is also recorded in the card\'s humanQA. Act on it, unblock the card, and continue the work.'
+        ].join('\n')
+      }, 'human');
+    } catch (e) {
+      console.error('[decisions] could not tell god of a Slack answer:', e);
+    }
+  }
+});
 /** The loopback-only reply endpoint (lets the bundled helper post back to Slack
  *  without ever seeing the bot token). Lifecycle is tied to `slackServer`. */
 let slackReplyServer: SlackReplyServer | null = null;
@@ -1930,6 +1959,11 @@ async function startSlackServer(): Promise<{ ok: boolean; url?: string; error?: 
     bindAllInterfaces: cfg.inboundBindAllInterfaces,
     signingSecret: cfg.slackSigningSecret,
     channelId: cfg.slackChannelId,
+    // A reply in a thread where an open question was posted is the decisions service's to read, not a request.
+    skipThread: (channel, threadTs) => {
+      const root = hive.root();
+      return !!root && isDecisionThread(join(root, 'tasks.json'), channel, threadTs);
+    },
     // Fires from the HTTP server's event loop (not the IPC thread); route through
     // liveWebContents() so a message arriving during window teardown can't throw.
     // Downloads any file attachments (bot token stays in main; local paths go to IPC).
@@ -6159,6 +6193,8 @@ app.whenReady().then(() => {
       else console.log('[slack] webhook listening', r.url ? `(tunnel: ${r.url})` : '(no tunnel)');
     });
   }
+  // The decisions service: a no-op unless switched on, configured, and given its token.
+  void decisionsHost.start().then((state) => console.log('[decisions]', state));
   // Auto-start the generic webhook only for endpoints the user has explicitly
   // enabled (each with its own secret) — never a default-on public surface.
   // Opt-in, like Slack; an install with no enabled endpoint opens no tunnel.
@@ -6220,6 +6256,7 @@ app.on('window-all-closed', () => {
 // exactly what's left to do.
 let analyticsFlushed = false;
 app.on('will-quit', (e) => {
+  decisionsHost.stop();
   try { writeRootsDryRun.flushAll(); } catch { /* best-effort */ }
   // Cost rows still queued for the ledger's lock: written now, or reported in log.jsonl.
   try { hive.flushCostLedger(); } catch (err) { console.error('[hive] flushCostLedger:', err); }
