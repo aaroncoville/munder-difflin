@@ -109,3 +109,43 @@ test('asks on a shared card id are left out and counted, and a lost record is sa
   assert.match(lost.out, /the next pass would post 0 /);
   assert.equal(fs.existsSync(state), false);
 });
+
+test('post opts a card in, in the record only, and says what the next pass would post for it; unpost opts it out', async (t) => {
+  const { dir, state } = hive(t);
+  const ledgerFile = path.join(dir, 'tasks.json');
+  const before = fs.readFileSync(ledgerFile, 'utf8');
+  const rec = { version: 1, since: '2026-11-30T06:00:00.000Z', threads: { 'C:1.1': { cardId: 'posted', index: 0, q: 'P?', channel: 'C', ts: '1.1' } }, handled: ['9.9'] };
+  fs.writeFileSync(state, JSON.stringify(rec));
+  const on = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
+  assert.deepEqual([on.code, on.out], [0, 'old opted in; the next pass would post 1 of its asks\n']);
+  const after = JSON.parse(fs.readFileSync(state, 'utf8'));
+  assert.deepEqual(after, { ...rec, optIn: ['old'] }, 'only the opt-in changes');
+  assert.equal(fs.readFileSync(ledgerFile, 'utf8'), before, 'the card is not written');
+  assert.equal((await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state])).code, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(state, 'utf8')).optIn, ['old'], 'posting twice keeps one entry');
+  const off = await run(['--hive', dir, 'decisions', 'unpost', 'old', '--state', state]);
+  assert.deepEqual([off.code, off.out, JSON.parse(fs.readFileSync(state, 'utf8')).optIn], [0, 'old opted out\n', []]);
+});
+
+test('post refuses a card id that is on no card or on two, and works only once the service has a record', async (t) => {
+  const { dir, state } = hive(t);
+  const ledgerFile = path.join(dir, 'tasks.json');
+  const none = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
+  assert.deepEqual([none.code, /has no record/.test(none.err), fs.existsSync(state)], [1, true, false]);
+  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T06:00:00.000Z', threads: {}, handled: [] }));
+  assert.match((await run(['--hive', dir, 'decisions', 'post', 'nope', '--state', state])).err, /no card has the id nope; nothing was changed/);
+  const tasks = JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).tasks;
+  fs.writeFileSync(ledgerFile, JSON.stringify({ tasks: [...tasks, { ...tasks[0], title: 'Twin' }] }));
+  const twin = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
+  assert.deepEqual([twin.code, /2 cards have the id old/.test(twin.err)], [1, true]);
+  assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).optIn, undefined);
+  assert.equal((await run(['--hive', dir, 'decisions', 'post', '--state', state])).code, 2, 'no card id');
+  assert.equal((await run(['--hive', dir, 'decisions', 'post', 'old', '--check-token', '--state', state])).code, 2);
+});
+
+test('after a lost record, post says older asks stay unposted', async (t) => {
+  const { dir, state } = hive(t);
+  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T06:00:00.000Z', lostAt: '2026-11-30T06:00:00.000Z', threads: {}, handled: [] }));
+  const r = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
+  assert.equal(r.out, 'old opted in; the next pass would post 0 of its asks (none asked before 2026-11-30T06:00:00.000Z: the record was lost once, so older asks are never posted)\n');
+});

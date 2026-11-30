@@ -497,7 +497,7 @@ test('the listener skips nothing the record does not hold, nor a recorded thread
 
 // ---- go-live: a cut-off, a cap, and a record that survives restarts ----
 
-test('switched on for the first time, the service posts only asks asked from then on, or opted in by their card', async (t) => {
+test('switched on for the first time, the service posts only asks asked from then on; a postToSlack card field is ignored', async (t) => {
   const file = ledger(t, [
     { id: 'old', title: 'Old', humanQA: [{ q: 'Old?', askedAt: '2026-11-01T00:00:00.000Z' }] },
     { id: 'undated', title: 'Undated', humanQA: [{ q: 'When?' }] },
@@ -508,12 +508,31 @@ test('switched on for the first time, the service posts only asks asked from the
   const slack = fakeSlack();
   const r = await service(file, slack).pass();
   assert.equal(record(file).since, '2026-11-30T12:00:00.000Z', 'the first pass records when the service was switched on');
-  assert.deepEqual([r.posted, r.older, r.carried], [2, 2, 0]);
-  assert.deepEqual(slack.posts.map((p) => /\(`(\w+)`\)/.exec(p.text)[1]), ['optin', 'new']);
+  assert.deepEqual([r.posted, r.older, r.carried], [1, 3, 0]);
+  assert.deepEqual(slack.posts.map((p) => /\(`(\w+)`\)/.exec(p.text)[1]), ['new']);
+  assert.equal(r.errors.filter((e) => /"postToSlack" on card optin is ignored/.test(e)).length, 1);
   // A later restart keeps the first cut-off.
   const later = service(file, fakeSlack(), { now: () => new Date('2026-12-05T00:00:00.000Z') });
   await later.pass();
   assert.equal(record(file).since, '2026-11-30T12:00:00.000Z');
+});
+
+test('a card opted in in the record has its older asks posted; a seat writing the card cannot opt it in', async (t) => {
+  const file = ledger(t, [{ id: 'old', title: 'Old', humanQA: [{ q: 'Old?', askedAt: '2026-11-01T00:00:00.000Z' }] }]);
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  const slack = fakeSlack();
+  const svc = service(file, slack);
+  // What a seat can do: write tasks.json.
+  const tasks = read(file);
+  fs.writeFileSync(file, JSON.stringify({ tasks: [{ ...tasks[0], postToSlack: true, decisionsOptIn: true }] }));
+  const seat = await svc.pass();
+  assert.deepEqual([seat.posted, seat.older], [0, 1]);
+  assert.equal(seat.errors.length, 1, 'the ignored field is reported');
+  assert.deepEqual((await svc.pass()).errors, [], 'once');
+  // What `hive decisions post old` does: write the record, while the service runs.
+  fs.writeFileSync(stateOf(file), JSON.stringify({ ...record(file), optIn: ['old'] }));
+  assert.equal((await svc.pass()).posted, 1);
+  assert.deepEqual(record(file).optIn, ['old'], 'the service\'s own write keeps the opt-in');
 });
 
 test('one pass posts at most five asks; the rest go out on later passes', async (t) => {
@@ -618,7 +637,8 @@ test('the hive is marked as posted to before the first post', async (t) => {
 });
 
 test('with the record lost between a post and its ledger write, an opted-in ask is not posted again; newer asks still are', async (t) => {
-  const file = ledger(t, [card({ postToSlack: true, humanQA: [{ q: Q, askedAt: '2026-11-01T00:00:00.000Z' }] })]);
+  const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: '2026-11-01T00:00:00.000Z' }] })]);
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
   const slack = fakeSlack();
   // The post is recorded, then the ledger write fails: the entry names no thread.
   await service(file, slack, { ledger: { link: () => { throw Object.assign(new Error('refused'), { code: 'EPERM' }); } } }).pass();
@@ -631,6 +651,10 @@ test('with the record lost between a post and its ledger write, an opted-in ask 
   assert.equal(r.errors.filter((e) => /record was missing/.test(e)).length, 1);
   assert.deepEqual([record(file).since, record(file).lostAt], ['2026-11-30T12:00:00.000Z', '2026-11-30T12:00:00.000Z']);
   assert.deepEqual((await svc.pass()).errors, [], 'reported once');
+  // Opting the card in again does not let its older ask through.
+  fs.writeFileSync(stateOf(file), JSON.stringify({ ...record(file), optIn: ['c1'] }));
+  assert.equal((await svc.pass()).posted, 0);
+  assert.equal(slack.posts.length, 1);
   const tasks = read(file);
   tasks.push({ id: 'c9', title: 'New', humanQA: [{ q: 'New?', askedAt: '2026-11-30T12:00:00.000Z' }] });
   fs.writeFileSync(file, JSON.stringify({ tasks }));
@@ -638,7 +662,7 @@ test('with the record lost between a post and its ledger write, an opted-in ask 
 });
 
 test('an entry naming a thread also shows the service ran here, without the marker', async (t) => {
-  const file = ledger(t, [card({ postToSlack: true }), { id: 'c2', humanQA: [{ q: 'z', a: 'done', slack: { channel: CH, ts: '9.9' } }] }]);
+  const file = ledger(t, [card(), { id: 'c2', humanQA: [{ q: 'z', a: 'done', slack: { channel: CH, ts: '9.9' } }] }]);
   fs.rmSync(stateOf(file));
   const slack = fakeSlack();
   const r = await service(file, slack).pass();
@@ -649,9 +673,27 @@ test('an entry naming a thread also shows the service ran here, without the mark
 test('when the marker cannot be written, nothing is posted', { skip: process.getuid?.() === 0 ? 'root ignores the folder mode' : false }, async (t) => {
   const file = ledger(t, [card()]);
   const slack = fakeSlack();
+  // The record lives in the app's data folder, not the hive: only the hive is read-only here.
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-data-'));
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }));
+  fs.copyFileSync(stateOf(file), path.join(data, 'decisions-state.json'));
   fs.chmodSync(path.dirname(file), 0o555);
   let r;
-  try { r = await service(file, slack).pass(); } finally { fs.chmodSync(path.dirname(file), 0o755); }
+  try { r = await service(file, slack, { statePath: path.join(data, 'decisions-state.json') }).pass(); } finally { fs.chmodSync(path.dirname(file), 0o755); }
   assert.equal(slack.posts.length, 0);
   assert.match(r.errors.join('\n'), /activation marker could not be written/);
+});
+
+test('an opt-in written while a pass is posting is kept when the service records its post', async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  const post = slack.post;
+  slack.post = async (...a) => {
+    // `hive decisions post other` lands between the service's read of the record and its write.
+    fs.writeFileSync(stateOf(file), JSON.stringify({ ...record(file), optIn: ['other'] }));
+    return post(...a);
+  };
+  assert.equal((await service(file, slack).pass()).posted, 1);
+  assert.deepEqual(record(file).optIn, ['other']);
+  assert.equal(Object.keys(record(file).threads).length, 1);
 });

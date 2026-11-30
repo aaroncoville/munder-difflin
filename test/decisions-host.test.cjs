@@ -15,7 +15,9 @@ function hiveLedger(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-host-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'tasks.json');
-  fs.writeFileSync(file, JSON.stringify({ tasks: [{ id: 'c1', title: 'T', postToSlack: true, humanQA: [{ q: 'Ship it?', askedAt: 'x' }] }] }));
+  fs.writeFileSync(file, JSON.stringify({ tasks: [{ id: 'c1', title: 'T', humanQA: [{ q: 'Ship it?', askedAt: 'x' }] }] }));
+  // The service's record, with the card opted in, so its undated ask is posted.
+  fs.writeFileSync(path.join(dir, 'decisions-state.json'), JSON.stringify({ version: 1, since: '2000-01-01T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
   return file;
 }
 

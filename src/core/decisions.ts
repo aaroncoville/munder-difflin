@@ -19,7 +19,8 @@
  * posted it for that entry; its replies are read only when its first message is this bot's post for that card.
  *
  * Switching the service on over a ledger of old open asks posts none of them: the record's creation time is a
- * cut-off, and an older ask is posted only when its card sets `postToSlack: true`. However many asks are due, one
+ * cut-off, and an older ask is posted only when its card is opted in, in that record (`hive decisions post`;
+ * a `postToSlack` field on the card, which any seat could write, is ignored). However many asks are due, one
  * pass posts at most POSTS_PER_PASS of them.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -27,7 +28,7 @@ import { dirname, join } from 'node:path';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { updateTaskLedgerFile, type TaskLedgerFileOptions } from './taskLedgerFile';
-import { freshDecisionsState, openDecisionsState, readDecisionsState, writeDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
+import { freshDecisionsState, openDecisionsState, readDecisionsState, updateDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
 
 /** Where an ask was posted. */
 export interface DecisionThread {
@@ -43,8 +44,6 @@ export interface OpenAsk {
   q: string;
   askedAt?: string;
   slack?: DecisionThread;
-  /** The card asks for its questions to be posted whenever they were asked (`postToSlack: true` on the card). */
-  optedIn?: true;
 }
 
 /** One message of a Slack thread, as conversations.replies returns it. */
@@ -130,7 +129,6 @@ export function openAsks(tasks: unknown): OpenAsk[] {
         q: entry.q as string,
         ...(typeof entry.askedAt === 'string' ? { askedAt: entry.askedAt } : {}),
         ...(threadOf(entry) ? { slack: threadOf(entry) } : {}),
-        ...(card.postToSlack === true ? { optedIn: true as const } : {}),
       });
     });
   }
@@ -180,7 +178,8 @@ export function planPosts(asks: OpenAsk[], state: DecisionsState, cap: number = 
     if (posted) { plan.unrecorded.push({ ask, thread: { channel: posted.channel, ts: posted.ts } }); continue; }
     const asked = ask.askedAt === undefined ? NaN : Date.parse(ask.askedAt);
     // After a lost record, an opt-in no longer lets an older ask through: it may have been posted already.
-    if (!(ask.optedIn && !state.lostAt) && !(asked >= since)) { plan.older.push(ask); continue; }
+    const optedIn = !!state.optIn?.includes(ask.cardId);
+    if (!(optedIn && !state.lostAt) && !(asked >= since)) { plan.older.push(ask); continue; }
     (plan.post.length < cap ? plan.post : plan.carried).push(ask);
   }
   return plan;
@@ -453,6 +452,7 @@ export class DecisionsService {
   private readonly distrusted = new Set<string>();
   private botId: string | null = null;
   private state: DecisionsState | null = null;
+  private reportedCardField = false;
 
   constructor(private readonly opts: DecisionsOptions) {}
 
@@ -460,8 +460,14 @@ export class DecisionsService {
     try { this.opts.log?.({ kind: 'decisions', ...event }); } catch { /* logging never stops a pass */ }
   }
 
-  private save(): void {
-    if (this.state) writeDecisionsState(this.opts.statePath, this.state);
+  /** Applies `apply` to the record on disk, under its lock, so another writer's fields (opt-ins) are kept. */
+  private change(apply: (state: DecisionsState) => void): void {
+    this.state = updateDecisionsState(this.opts.statePath, (found) => {
+      const base = found ?? this.state;
+      if (!base) return null;
+      apply(base);
+      return base;
+    });
   }
 
   /**
@@ -484,7 +490,8 @@ export class DecisionsService {
     }
     report.open = asks.length;
     try {
-      if (!this.state) {
+      // Read afresh each pass: `hive decisions post` changes the opt-ins while the service runs.
+      {
         const opened = openDecisionsState(this.opts.statePath, now(), postedBefore(this.opts.ledgerPath, tasks));
         this.state = opened.state;
         if (opened.lost) {
@@ -498,6 +505,11 @@ export class DecisionsService {
       return report;
     }
     const state = this.state;
+    const ignored = tasks.filter((c) => isObject(c) && 'postToSlack' in c).map((c) => String((c as Card).id));
+    if (ignored.length && !this.reportedCardField) {
+      this.reportedCardField = true;
+      report.errors.push(`"postToSlack" on card ${ignored.join(', ')} is ignored; opt a card in with hive decisions post <card>`);
+    }
     if (!this.botId) {
       const me = await this.opts.slack.whoami();
       if (!me.ok) { report.errors.push(`auth.test: ${me.error}`); return report; }
@@ -537,8 +549,7 @@ export class DecisionsService {
         const r = await this.opts.slack.post(this.opts.channel, decisionMessage(ask, this.opts.userId));
         if (!r.ok) { report.errors.push(`post ${ask.cardId}: ${r.error}`); continue; }
         const posted: PostedThread = { cardId: ask.cardId, index: ask.index, q: ask.q, ...(ask.askedAt !== undefined ? { askedAt: ask.askedAt } : {}), channel: this.opts.channel, ts: r.ts };
-        state.threads[`${posted.channel}:${posted.ts}`] = posted;
-        this.save();
+        this.change((st) => { st.threads[`${posted.channel}:${posted.ts}`] = posted; });
         report.posted++;
         this.log({ event: 'posted', card: ask.cardId, ts: r.ts });
         // Its replies are read from the next pass on.
@@ -581,8 +592,7 @@ export class DecisionsService {
   }
 
   private async note(channel: string, ts: string, reply: string, text: string): Promise<void> {
-    this.state?.handled.push(reply);
-    this.save();
+    this.change((st) => { st.handled.push(reply); });
     await this.opts.slack.reply(channel, ts, text);
   }
 

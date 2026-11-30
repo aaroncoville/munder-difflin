@@ -2,16 +2,24 @@
  * `hive decisions preview`: what the decisions service's next pass would post, read without posting anything,
  * writing anything or reading any Slack thread, so it can be checked before the service is switched on.
  *
+ * `hive decisions post <card>` / `unpost <card>`: opt a card's asks in to being posted whatever their age, or out
+ * again. The opt-in is kept in the service's own record in the app's data folder, which a sandboxed seat cannot
+ * write, never on the card. Neither command posts anything.
+ *
  * With --check-token it also reads the service's bot token from the keychain and asks Slack which bot it
  * belongs to (auth.test, which posts nothing). The token is never printed.
  */
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { appDataDir } from './appDataDir';
+import { readFileSync } from 'node:fs';
 import { POSTS_PER_PASS, previewDecisions, slackWebApi, type DecisionsSlack } from './decisions';
+import { updateDecisionsState } from './decisionsState';
 import { readKeychainToken } from './decisionsToken';
 
 export const DECISIONS_CLI_USAGE = `usage: hive [--hive <dir>] decisions preview [--state <file>] [--check-token]
+       hive [--hive <dir>] decisions post <card> [--state <file>]
+       hive [--hive <dir>] decisions unpost <card> [--state <file>]
 
 Prints what the decisions service's next pass would post to Slack, without
 posting, writing or reading any thread: the cut-off, how many open asks are
@@ -24,6 +32,11 @@ options:
                    app's data folder)
   --check-token    also read the bot token from the keychain and print the bot
                    it belongs to (Slack auth.test; posts nothing)
+
+post <card> opts the card in: its open asks are posted whatever their age (at
+most ${POSTS_PER_PASS} a pass), by the service's next passes. unpost <card> opts it out.
+Both refuse a card id that is not on exactly one card, and need the service's
+record, which its first pass creates. Neither posts anything.
 
 exit status: 0 done; 1 error, or --check-token found no usable token; 2 usage
 `;
@@ -63,9 +76,13 @@ export async function runDecisionsCli(argv: string[], env: Record<string, string
     else if (a.startsWith('--')) return usage(`unknown option ${a}`);
     else positional.push(a);
   }
-  if (positional.length !== 2 || positional[0] !== 'decisions' || positional[1] !== 'preview') return usage('');
+  const command = positional[1];
+  const isPost = command === 'post' || command === 'unpost';
+  if (positional[0] !== 'decisions' || !(command === 'preview' ? positional.length === 2 : isPost && positional.length === 3)) return usage('');
   if (!hive) return usage('no hive folder: pass --hive <dir> or set HIVE_ROOT');
+  if (isPost && checkToken) return usage(`--check-token does not apply to ${command}`);
   const statePath = state ?? (deps.defaultStatePath ?? (() => join(appDataDir(process.platform, env, homedir()), 'decisions-state.json')))();
+  if (isPost) return optIn(command === 'post', positional[2], join(hive, 'tasks.json'), statePath, io, (deps.now ?? (() => new Date()))());
 
   let status = 0;
   try {
@@ -96,4 +113,35 @@ export async function runDecisionsCli(argv: string[], env: Record<string, string
     }
   }
   return status;
+}
+
+/** Opts card `cardId` in (or out) in the record at `statePath`, and says what the next pass would post for it. */
+function optIn(on: boolean, cardId: string, ledgerPath: string, statePath: string, io: DecisionsCliIo, now: Date): number {
+  try {
+    const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as { tasks?: unknown };
+    const cards = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
+    const n = cards.filter((c) => !!c && typeof c === 'object' && (c as { id?: unknown }).id === cardId).length;
+    if (n !== 1) {
+      io.stderr(`hive: ${n === 0 ? `no card has the id ${cardId}` : `${n} cards have the id ${cardId}, so it names no card for certain`}; nothing was changed\n`);
+      return 1;
+    }
+    let missing = false;
+    const written = updateDecisionsState(statePath, (found) => {
+      if (!found) { missing = true; return null; }
+      const rest = (found.optIn ?? []).filter((c) => c !== cardId);
+      return { ...found, optIn: on ? [...rest, cardId] : rest };
+    });
+    if (missing || !written) {
+      io.stderr(`hive: the decisions service has no record at ${statePath} yet; it creates one on its first pass. Nothing was changed\n`);
+      return 1;
+    }
+    if (!on) { io.stdout(`${cardId} opted out\n`); return 0; }
+    const p = previewDecisions(ledgerPath, statePath, now);
+    const mine = p.wouldPost.filter((c) => c === cardId).length;
+    io.stdout(`${cardId} opted in; the next pass would post ${mine} of its asks${written.lostAt ? ` (none asked before ${written.since}: the record was lost once, so older asks are never posted)` : ''}\n`);
+    return 0;
+  } catch (e) {
+    io.stderr(`hive: ${(e as Error).message}\n`);
+    return 1;
+  }
 }
