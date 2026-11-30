@@ -25,8 +25,16 @@
  *  - still running: the run is not started again. The task is skipped with a reason naming the process, the same
  *    "hung" report a live lease holder gets; the run goes on once the process has ended. Stopping a stuck one is the
  *    operator's call.
- *  - gone, or never reported: the attempt counts. The runner is started again only while fewer than MAX_RUN_ATTEMPTS
- *    attempts have been made; after that the run is marked failed with the reason.
+ *  - gone: the CLI may have finished while no scheduler watched it. With an output folder (runFilesDir), the CLI
+ *    wrote its output to files of the run's attempt, and a complete result there is judged (the done-check
+ *    included) and recorded, with its cost row and done mail, and the run is never started again.
+ *  - gone with no complete result, or never reported: the CLI died, and the attempt counts. The runner is started
+ *    again only while fewer than MAX_RUN_ATTEMPTS attempts have been made; after that the run is marked failed.
+ *  - still running past its time limit, or with an output file past the output bound: the CLI ran on while no
+ *    scheduler watched it, so the bounds the runner would have kept are kept now: it is killed with its group and
+ *    the run fails, without another attempt.
+ * A normal quit leaves a run whose CLI has started to that CLI, for the next start to read as above
+ * (stopForQuit).
  * Before the process is started, the runner says what its command line will hold that no other process's does: the
  * headless seat's settings file argument, for a settings file of this run and attempt's own (headlessRunner.ts). That
  * is written to the run row first; a runner that cannot have it
@@ -74,17 +82,18 @@
  * failed with the CLI's reason, never done.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { closeSync, fstatSync, openSync, readdirSync, readSync, rmSync, statSync } from 'node:fs';
+import { hostname, uptime } from 'node:os';
 import { join } from 'node:path';
 import { defaultStartTime, isStaleHolder } from '../fileLock';
 import { probeProcessGroups, type GroupProcRow } from '../processGroups';
-import type { HeadlessRun } from '../headlessSeat';
+import { HEADLESS_MAX_OUTPUT_BYTES, headlessOutputFiles, judgeHeadlessOutput, readBounded, readTail, type HeadlessRun } from '../headlessSeat';
 import { appendCostLedgerRow, COST_LEDGER_FILE } from '../costLedgerFile';
-import { headlessCostRow, headlessDoneMessage, writeOutboxMessage } from '../headlessStream';
+import { checkHeadlessOutput, headlessCostRow, headlessDoneMessage, writeOutboxMessage } from '../headlessStream';
 import { leaseStatus, ownsLease, releaseLease, renewLease, takeLease, type HeldLease, type LeaseStatus } from './lease';
 import type { RunnerProcess, SchedulerStore, StoredRun } from './store';
 import { slotAtOrBefore, type ScheduledTask, type Slot } from './task';
+import { DEFAULT_SCHEDULED_TIMEOUT_MS } from './headlessRunner';
 import { usageLimitStop } from './usageLimit';
 
 /** What a runner is given: the run, the definition frozen at claim, and the cap to pass as --max-budget-usd. */
@@ -145,24 +154,38 @@ interface Flight {
   proc: { pid: number; pgid: number | null } | null;
   /** The lease heartbeat while its runner works. */
   beat?: ReturnType<typeof setInterval>;
-  /** Whether the quit has signalled its process group. */
-  signalled: boolean;
+  /** Whether its runner's launch was allowed (onLaunch returned), so its CLI is being or has been started. */
+  launched: boolean;
+  /** Whether the quit refused its runner's launch (onLaunch), so no CLI of it was started. */
+  launchRefused: boolean;
   /** Whether it has been recorded as stopped by quit. */
   recorded: boolean;
 }
 
-/** Signals a run's process group (its process, when it leads none), if it has reported one. */
-function signalFlight(f: Flight, sig: NodeJS.Signals): void {
-  if (!f.proc) return;
-  f.signalled = true;
-  try { process.kill(f.proc.pgid !== null && f.proc.pgid > 1 ? -f.proc.pgid : f.proc.pid, sig); } catch { /* already gone */ }
-}
+/** What a run's output files say (Scheduler.readRunResult). */
+type RunFileResult =
+  | { kind: 'none' }
+  | { kind: 'unreadable'; why: string }
+  | { kind: 'complete'; j: ReturnType<typeof judgeHeadlessOutput>; stdout: string; stderr: string; finishedAt: number | null }
+  | { kind: 'over'; complete: boolean; j: ReturnType<typeof judgeHeadlessOutput>; stdout: string; stderr: string; why: string };
 
 /** A run a quit stopped. */
 export interface StoppedRun { taskId: string; runId: string; slot: string; agentId: string; ranMs: number }
 
 /** The longest one process start-time read may take (it runs ps on macOS). */
 const START_READ_MS = 500;
+
+/** How many times, and how far apart, a launched CLI's start time is read when a read gives nothing. */
+const START_READ_TRIES = 4;
+const START_RETRY_MS = 1000;
+
+/** How long a run left running may stay unconfirmed (its CLI can be neither proven its own nor proven gone) before
+ *  the board and god are told. */
+export const UNCONFIRMED_TELL_MS = 10 * 60_000;
+
+/** Whether the process recorded as a run's CLI is that CLI: proven its own, proven gone (or another process), or
+ *  not known, because a read failed or timed out, or its start time was never recorded. */
+type CliIdentity = 'own' | 'gone' | 'unknown';
 
 export interface SchedulerOptions {
   store: SchedulerStore;
@@ -179,6 +202,15 @@ export interface SchedulerOptions {
   startTime?: (pid: number, timeoutMs: number) => string | null;
   /** One read of the process table, with process groups (processGroups.ts probeProcessGroups). */
   processTable?: () => Promise<GroupProcRow[]>;
+  /** The private folder the runner's CLI writes its output files to (headlessSeat outputDir), named by run id and
+   *  attempt: where a run that ended while no scheduler watched it is read from. */
+  runFilesDir?: string;
+  /** The output bound of each of a run's output files (default HEADLESS_MAX_OUTPUT_BYTES). */
+  maxOutputBytes?: number;
+  /** When this machine last started (epoch ms); for tests. A process recorded as started before it cannot be alive. */
+  bootTime?: () => number | null;
+  /** Sends a signal (process.kill); for tests. */
+  kill?: (pid: number, sig: NodeJS.Signals) => void;
   hooks?: SchedulerHooks;
 }
 
@@ -194,7 +226,10 @@ export interface TickReport {
    *  fires after a later one, so the task runs nothing until that slot's time comes; this says so on every tick. */
   ahead: Array<{ taskId: string; slot: string; slotAt: number; reason: string }>;
   /** Tasks paused because MAX_UNRECORDED_RUNS of their runs have spent with their cost rows unwritten: the runs. */
-  paused: Array<{ taskId: string; runs: string[]; reason: string }>;
+  paused: Array<{ taskId: string; runs: string[]; reason: string; lost: number }>;
+  /** Runs left running whose CLI has been neither proven their own nor proven gone for UNCONFIRMED_TELL_MS or more,
+   *  and since when. They are not started again. */
+  unconfirmed: Array<{ taskId: string; runId: string; since: number }>;
 }
 
 /** The lease was taken over while this holder was still working. */
@@ -270,8 +305,8 @@ export class Scheduler {
    *  and the run is recorded, with the process the runner reported, if any. A quit waits on these, not on processes,
    *  so a run whose process is not reported yet is not missed. */
   private readonly flights = new Map<string, Flight>();
-  /** Set by stopForQuit: no runner starts and no CLI is launched, a process reported from now on is stopped at once,
-   *  and a run whose CLI the quit stopped is recorded as stopped by quit. */
+  /** Set by stopForQuit: no runner starts and no CLI is launched; a run whose launch the quit refused is recorded as
+   *  stopped by quit, and a run whose CLI was launched is left to it. */
   private quitting = false;
   private readonly stopped: StoppedRun[] = [];
 
@@ -285,7 +320,7 @@ export class Scheduler {
 
   /** Resumes every unfinished run and claims and runs every due slot, each task under its lease, all at once. */
   async tick(): Promise<TickReport> {
-    const report: TickReport = { ran: [], skipped: [], errors: [], ahead: [], paused: [] };
+    const report: TickReport = { ran: [], skipped: [], errors: [], ahead: [], paused: [], unconfirmed: [] };
     await Promise.all(this.store.tasks().map((t) => this.tickTask(t.def.id, t.createdAt, report)));
     return report;
   }
@@ -356,7 +391,51 @@ export class Scheduler {
           run = null;
         }
       }
-      if (run && run.state === 'running' && !run.runner && run.runnerMarker) {
+      // With output files, a run left running is judged by its result first, then by whether its own CLI is still
+      // running (pid, start time and launch marker all its own). Only a CLI proven its own is ever signalled; only one
+      // proven gone lets the attempt count as lost and the run start again; one that cannot be told is waited for.
+      if (run && run.state === 'running' && this.o.runFilesDir) {
+        const read = this.readRunResult(run);
+        // A CLI still running (and proven the run's own) after its result is complete, or past the bound, is stopped.
+        if (read.kind !== 'none' && read.kind !== 'unreadable' && run.runner && await this.cliIdentity(run) === 'own') this.stopSurvivor(run.runner);
+        if (read.kind !== 'none') {
+          this.unsure.delete(run.id);
+          const end = this.recordFromFiles(run, lease, read, problem);
+          report.ran.push({ taskId, runId: run.id, slot: run.slot, state: end });
+          return;
+        }
+        if (!run.runner && run.runnerMarker) {
+          const why = await this.adoptUnrecorded(run, lease);
+          if (why) {
+            report.skipped.push({ taskId, reason: why });
+            return;
+          }
+          run = this.store.run(run.id) as StoredRun;
+        }
+        const who = run.runner ? await this.cliIdentity(run) : 'gone';
+        if (who === 'unknown') {
+          this.unconfirmed(run, report);
+          return;
+        }
+        this.unsure.delete(run.id);
+        if (run.runner && who === 'own') {
+          const over = this.overLimits(run);
+          if (over) {
+            this.stopSurvivor(run.runner);
+            this.loseRun(run, lease, `${over} while the app was closed, so its CLI was stopped at this start; what it spent is unknown, and it is not started again`, { terminal: true, keepFiles: false });
+            report.ran.push({ taskId, runId: run.id, slot: run.slot, state: 'failed' });
+            return;
+          }
+          report.skipped.push({ taskId, reason: `task ${taskId}: run ${run.id}'s CLI (pid ${run.runner.pid}) is still running from before this start; it is waited for`, runner: run.runner });
+          return;
+        }
+        // Its CLI ended without a result (a shutdown or logout kills it): the attempt's spend is unknown. It may be
+        // started again, as any interrupted attempt, but the lost spend counts toward the pause.
+        if (run.attempt >= 1) this.loseRun(run, lease, 'its CLI ended while the app was closed without writing a result, so this attempt\'s spend is unknown and not recorded', { terminal: false, keepFiles: false });
+        if (this.paused(def, report, problem)) return;
+        run = this.store.run(run.id) as StoredRun;
+      }
+      if (run && run.state === 'running' && !this.o.runFilesDir && !run.runner && run.runnerMarker) {
         const why = await this.adoptUnrecorded(run, lease);
         if (why) {
           report.skipped.push({ taskId, reason: why });
@@ -364,7 +443,7 @@ export class Scheduler {
         }
         run = this.store.run(run.id) as StoredRun;
       }
-      if (run && run.state === 'running' && run.runner) {
+      if (run && run.state === 'running' && !this.o.runFilesDir && run.runner) {
         const why = this.survivor(run, run.runner);
         if (why) {
           report.skipped.push({ taskId, reason: why, runner: run.runner });
@@ -382,7 +461,9 @@ export class Scheduler {
     } catch (e) {
       report.errors.push({ taskId, error: (e as Error).message });
     } finally {
-      releaseLease(this.store, lease);
+      // After a quit the store may be closed while a run left running still has its turn; its lease is then judged by
+      // its holder at the next start.
+      try { releaseLease(this.store, lease); } catch (e) { report.errors.push({ taskId, error: `the lease could not be released: ${(e as Error).message}` }); }
       this.inFlight.delete(taskId);
     }
   }
@@ -425,6 +506,177 @@ export class Scheduler {
     return null;
   }
 
+  /** The output files of a run's current attempt, when the runner writes them. */
+  private runFiles(run: Pick<StoredRun, 'id' | 'attempt'>): { stdout: string; stderr: string } | null {
+    return this.o.runFilesDir ? headlessOutputFiles(this.o.runFilesDir, `${run.id}.a${run.attempt}`) : null;
+  }
+
+  private removeRunFiles(run: Pick<StoredRun, 'id' | 'attempt'>): void {
+    const files = this.runFiles(run);
+    if (files) for (const f of [files.stdout, files.stderr]) { try { rmSync(f, { force: true }); } catch { /* left for the next start */ } }
+  }
+
+  /** Why a run's CLI, still running, has gone past what it was allowed: its time limit (since it started) or the
+   *  output bound of either output file. Null when neither. */
+  private overLimits(run: StoredRun): string | null {
+    const limitMs = run.snapshot.timeoutMs ?? DEFAULT_SCHEDULED_TIMEOUT_MS;
+    if (run.startedAt !== null && this.now() - run.startedAt > limitMs) return `the run went past its time limit of ${limitMs} ms`;
+    const files = this.runFiles(run);
+    const bound = this.o.maxOutputBytes ?? HEADLESS_MAX_OUTPUT_BYTES;
+    for (const stream of ['stdout', 'stderr'] as const) {
+      let size = 0;
+      try { if (files) size = statSync(files[stream]).size; } catch { /* not there */ }
+      if (size > bound) return `the run's ${stream} passed the output bound of ${bound} bytes`;
+    }
+    return null;
+  }
+
+  /** Kills a run's CLI that outlived its scheduler, with its group, never the app's own process. */
+  private stopSurvivor(p: RunnerProcess): void {
+    const kill = this.o.kill ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
+    try { kill(p.pgid !== null && p.pgid > 1 ? -p.pgid : p.pid, 'SIGKILL'); } catch { /* already gone */ }
+  }
+
+  /** Whether the process recorded as a run's CLI is that CLI (CliIdentity).
+   *  - Own: its pid is listed in the process table with the run's launch marker as whole arguments, its start time
+   *    reads as the one recorded, and it started after this machine last started.
+   *  - Gone: the table does not list the pid, or what was read of it does not match (another command line, another
+   *    start time, or a start before the last boot): a pid reused by another program, or a group with that number.
+   *  - Unknown: the table or the start time could not be read, or no start time or marker was recorded to match.
+   *  Unknown is never taken for gone: a CLI that may be alive and spending is not started a second time. */
+  private async cliIdentity(run: StoredRun): Promise<CliIdentity> {
+    const p = run.runner;
+    if (!p) return 'gone';
+    let rows: GroupProcRow[];
+    try { rows = await (this.o.processTable ?? probeProcessGroups)(); } catch { return 'unknown'; }
+    const row = rows.find((r) => r.pid === p.pid);
+    if (!row) return 'gone';
+    const marker = run.runnerMarker;
+    if (marker && !` ${row.commandLine} `.includes(` ${marker}`)) return 'gone';
+    if (!p.started) return 'unknown';
+    const now = (this.o.startTime ?? defaultStartTime)(p.pid, START_READ_MS);
+    if (now === null) return 'unknown';
+    if (now !== p.started) return 'gone';
+    // A start time read by ps (fileLock.ts defaultStartTime) is the wall-clock time in UTC; another form gives no date.
+    const began = p.started.startsWith('ps:') ? Date.parse(`${p.started.slice(3)} UTC`) : Number.NaN;
+    const boot = (this.o.bootTime ?? (() => Date.now() - uptime() * 1000))();
+    if (!Number.isNaN(began) && boot !== null && boot > began) return 'gone';
+    return marker ? 'own' : 'unknown';
+  }
+
+  /** Since when each run left running has had a CLI that could not be told (cliIdentity 'unknown'), by run id. */
+  private readonly unsure = new Map<string, number>();
+
+  /** A run whose CLI can be neither proven its own nor proven gone waits as it is: nothing is signalled and nothing is
+   *  started, and it is looked at again on the next tick. Once that has lasted UNCONFIRMED_TELL_MS it is reported,
+   *  and god is told, once per attempt. */
+  private unconfirmed(run: StoredRun, report: TickReport): void {
+    const now = this.now();
+    const since = this.unsure.get(run.id) ?? now;
+    this.unsure.set(run.id, since);
+    const pid = run.runner ? run.runner.pid : null;
+    report.skipped.push({ taskId: run.taskId, reason: `task ${run.taskId}: whether run ${run.id}'s CLI (pid ${pid}) is still running cannot be confirmed (the process table or its start time could not be read, or no start time was recorded); it is not started again, nothing is signalled, and it is checked again on the next tick` });
+    if (now - since < UNCONFIRMED_TELL_MS) return;
+    report.unconfirmed.push({ taskId: run.taskId, runId: run.id, since });
+    const id = `${new Date(run.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-unconfirmed-${run.id}-a${run.attempt}`;
+    try {
+      if (!mailWritten(join(this.o.hiveRoot, 'agents', run.snapshot.agentId, 'outbox'), id)) {
+        writeOutboxMessage(this.o.hiveRoot, run.snapshot.agentId, { id, to: 'god', act: 'inform', created_at: new Date(now).toISOString(),
+          subject: `Scheduled run ${run.id} of ${run.taskId}: whether its CLI is still running cannot be confirmed`,
+          body: `Task ${run.taskId}, run ${run.id} (slot ${run.slot}), attempt ${run.attempt}: since ${new Date(since).toISOString()} its CLI (pid ${pid}) could be neither confirmed as still running nor as gone. The run is not started again and nothing is signalled until that can be told. If no CLI of it is running, removing the run's row frees the task.` });
+      }
+    } catch { /* the board still shows it */ }
+  }
+
+  /** What a run's output files say: a complete result, a result past the output bound (with what can be read of it),
+   *  files that cannot be read, or nothing to go on (no file, or no complete result: the CLI ended without one, or is
+   *  still running). Only a file that is not there counts as no file. */
+  private readRunResult(run: StoredRun): RunFileResult {
+    const files = this.runFiles(run);
+    if (!files) return { kind: 'none' };
+    const bound = this.o.maxOutputBytes ?? HEADLESS_MAX_OUTPUT_BYTES;
+    const out = readBounded(files.stdout, bound);
+    if (out.error) return { kind: 'unreadable', why: out.error };
+    if (out.missing) return { kind: 'none' };
+    // The bound covers stderr as it covers stdout, as while the run is watched; a stderr that is not there is fine.
+    const err = readBounded(files.stderr, bound);
+    if (out.over) {
+      // The result line is the last one; a CLI past the bound may still have printed it, with what it spent.
+      const tail = readTail(files.stdout, Math.min(bound, 64 * 1024)) ?? '';
+      const j = judgeHeadlessOutput({ stdout: tail, exitCode: null, signal: null, exitKnown: false });
+      return { kind: 'over', complete: j.complete, j, stdout: tail, stderr: err.text, why: `the CLI's stdout passed the output bound of ${bound} bytes while the app was closed` };
+    }
+    const j = judgeHeadlessOutput({ stdout: out.text, exitCode: null, signal: null, exitKnown: false });
+    const errWhy = err.error ? `the CLI's stderr could not be read (${err.error})` : err.over ? `the CLI's stderr passed the output bound of ${bound} bytes while the app was closed` : null;
+    if (errWhy) return { kind: 'over', complete: j.complete, j, stdout: out.text, stderr: err.text, why: errWhy };
+    if (!j.complete) return { kind: 'none' };
+    return { kind: 'complete', j, stdout: out.text, stderr: err.text, finishedAt: out.mtimeMs };
+  }
+
+  /** Records a run left running from what its output files say (readRunResult, not 'none'), and returns how it ends. */
+  private recordFromFiles(run: StoredRun, lease: HeldLease, read: Exclude<RunFileResult, { kind: 'none' }>, problem: (error: string) => void): StoredRun['state'] {
+    if (read.kind === 'unreadable') {
+      this.loseRun(run, lease, `its result could not be read (${read.why}), so what it spent is unknown; its output files are kept, and it is not started again`, { terminal: true, keepFiles: true });
+      return 'failed';
+    }
+    if (read.kind === 'over' && !read.complete) {
+      this.loseRun(run, lease, `${read.why}, and no result could be read from its stdout, so what it spent is unknown; its output files are kept, and it is not started again`, { terminal: true, keepFiles: true });
+      return 'failed';
+    }
+    const s = run.snapshot;
+    const startedAt = run.startedAt ?? run.claimedAt;
+    let error = read.j.error;
+    let ok = read.j.ok;
+    if (read.kind === 'over') {
+      error = read.why;
+      ok = false;
+    } else {
+      // The limit keeps its meaning when nobody watched: the result file's last write is when the CLI printed its
+      // result, set by the system rather than by what the CLI says about itself.
+      const limitMs = s.timeoutMs ?? DEFAULT_SCHEDULED_TIMEOUT_MS;
+      if (read.finishedAt !== null && read.finishedAt - startedAt > limitMs) {
+        error = `the run went past its time limit while the app was closed: it finished ${Math.round((read.finishedAt - startedAt) / 1000)} s after it started, over its limit of ${limitMs} ms`;
+        ok = false;
+      }
+    }
+    const cli: HeadlessRun = {
+      ok, outcome: ok ? 'success' : read.j.outcome === 'budget-stop' ? 'budget-stop' : 'failed', exitCode: null, signal: null,
+      result: read.j.result, sessionId: read.j.sessionId, totalCostUsd: read.j.totalCostUsd, subtype: read.j.subtype, error,
+      stdout: read.stdout, stderr: read.stderr, argv: [], cwd: s.cwd, settingsFile: '', outputFile: s.outputFile,
+      timedOut: false, killSignal: null, startedAt, swept: 0, sweepError: null,
+    };
+    const check = cli.ok
+      ? checkHeadlessOutput({ hiveRoot: this.o.hiveRoot, agentId: s.agentId, cwd: s.cwd }, s.outputFile, { notBefore: startedAt })
+      : { done: false, reason: `the run did not succeed: ${cli.error ?? 'the CLI reported an error'}` };
+    const outcome: RunnerOutcome = { run: cli, done: check.done, doneReason: check.reason };
+    this.guarded(lease, "UPDATE scheduler_runs SET state = 'ran', outcome = ? WHERE id = ?", JSON.stringify(outcome), run.id);
+    // Output past the bound, or that could not be read, is kept to show why the run failed.
+    if (read.kind !== 'over') this.removeRunFiles(run);
+    return this.finish(this.store.run(run.id) as StoredRun, lease, problem);
+  }
+
+  /** Records that an attempt of a run spent what cannot be known (its CLI ended or was stopped without a result, or its
+   *  result cannot be read): it counts toward the pause for unrecorded spend, and god is told, once per attempt. A
+   *  terminal one ends the run failed with no cost row; otherwise the run may be started again. */
+  private loseRun(run: StoredRun, lease: HeldLease, why: string, o: { terminal: boolean; keepFiles: boolean }): void {
+    const reason = `attempt ${run.attempt}: ${why}`;
+    if (o.terminal) {
+      this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, cost_state = 'none', cost_reason = ?, mail_state = 'none', lost_attempts = COALESCE(lost_attempts, 0) + 1, lost_reason = ?, ended_at = ? WHERE id = ?",
+        why, 'what the run spent is unknown', reason, this.now(), run.id);
+    } else {
+      this.guarded(lease, 'UPDATE scheduler_runs SET lost_attempts = COALESCE(lost_attempts, 0) + 1, lost_reason = ? WHERE id = ?', reason, run.id);
+    }
+    if (!o.keepFiles) this.removeRunFiles(run);
+    const id = `${new Date(run.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-lost-${run.id}-a${run.attempt}`;
+    try {
+      if (!mailWritten(join(this.o.hiveRoot, 'agents', run.snapshot.agentId, 'outbox'), id)) {
+        writeOutboxMessage(this.o.hiveRoot, run.snapshot.agentId, { id, to: 'god', act: 'inform', created_at: new Date(this.now()).toISOString(),
+          subject: `Scheduled run ${run.id} of ${run.taskId}: spend unknown, not recorded`,
+          body: `Task ${run.taskId}, run ${run.id} (slot ${run.slot}), ${reason}. No cost row could be written for it. Runs whose spend is not recorded count toward pausing the task.` });
+      }
+    } catch { /* the status and the board still show it */ }
+  }
+
   /** Records the runner's process on the run row; see the header. The start time is read after, off the spawn path. A
    *  write that fails is reported through `problem`: the run then counts as unrecorded if this scheduler stops. */
   private recordRunner(run: StoredRun, lease: HeldLease, proc: { pid: number; pgid: number | null }, problem: (error: string) => void): void {
@@ -432,13 +684,19 @@ export class Scheduler {
     try {
       this.guarded(lease, 'UPDATE scheduler_runs SET runner_pid = ?, runner_pgid = ?, runner_host = ? WHERE id = ?', proc.pid, proc.pgid, hostname(), run.id);
     } catch (e) { failed('the pid', e); return; }
-    setImmediate(() => {
+    // A read that gives nothing is tried again: a run whose start time is missing cannot be judged by it later, and
+    // waits whenever its pid is listed.
+    const read = (tries: number): void => {
       const started = (this.o.startTime ?? defaultStartTime)(proc.pid, START_READ_MS);
-      if (started === null) return;
+      if (started === null) {
+        if (tries > 1) setTimeout(() => read(tries - 1), START_RETRY_MS).unref?.();
+        return;
+      }
       try {
         this.guarded(lease, 'UPDATE scheduler_runs SET runner_started = ? WHERE id = ? AND runner_pid = ?', started, run.id, proc.pid);
       } catch (e) { failed('the start time', e); }
-    });
+    };
+    setImmediate(() => read(START_READ_TRIES));
   }
 
   /** Claims the due slot, freezing the task's definition as it is stored now; null when there is none to claim. */
@@ -481,7 +739,7 @@ export class Scheduler {
       }
       if (this.quitting) return run.state;
       // In the same synchronous step as the check above, so a quit that begins from here on sees this run.
-      const flight: Flight = { runId: run.id, taskId: run.taskId, slot: run.slot, agentId: run.snapshot.agentId, lease, startedAt: this.now(), proc: null, signalled: false, recorded: false };
+      const flight: Flight = { runId: run.id, taskId: run.taskId, slot: run.slot, agentId: run.snapshot.agentId, lease, startedAt: this.now(), proc: null, launched: false, launchRefused: false, recorded: false };
       this.flights.set(run.id, flight);
       try {
         return await this.fly(run, flight, problem);
@@ -507,43 +765,45 @@ export class Scheduler {
         runId: run.id, taskId: run.taskId, slot: run.slot, snapshot: run.snapshot, maxBudgetUsd: run.snapshot.maxBudgetUsd, attempt: run.attempt + 1,
         onProcess: (proc) => {
           flight.proc = proc;
-          // A process reported once a quit has begun is stopped at once.
-          if (this.quitting) signalFlight(flight, 'SIGTERM');
           this.recordRunner(started, lease, proc, problem);
         },
         onLaunch: (marker) => {
           // The runner must not start its CLI when this throws (RunJob.onLaunch), so none starts once a quit has begun.
-          if (this.quitting) throw new Error('the app is quitting, so no CLI is started');
+          if (this.quitting) {
+            flight.launchRefused = true;
+            throw new Error('the app is quitting, so no CLI is started');
+          }
           this.guarded(lease, 'UPDATE scheduler_runs SET runner_marker = ? WHERE id = ?', marker, started.id);
+          flight.launched = true;
         },
       });
       if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');
     } catch (e) {
-      if (this.quitting) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
+      // Stopped by quit only when the quit refused the launch; a runner that failed for its own reason says so.
+      if (flight.launchRefused) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?", `the runner failed: ${(e as Error).message}`, this.now(), run.id);
       return 'failed';
     } finally {
       clearInterval(beat);
     }
-    // Only a run whose process the quit signalled is stopped by quit; one that ended for its own reason meanwhile is
-    // recorded as any other, with the cost it reported.
-    if (flight.signalled && !outcome.run.ok) {
-      return this.recordStopped(flight, `the app quit while the run's CLI was working, so its process group was stopped after ${Math.round((this.now() - flight.startedAt) / 1000)} s`);
-    }
+    // A runner that reports a refused launch as a result rather than a throw (the shipped one does) started no CLI.
+    if (flight.launchRefused && !outcome.run.ok) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
     if (flight.recorded) return 'failed';
     this.guarded(lease, "UPDATE scheduler_runs SET state = 'ran', outcome = ? WHERE id = ?", JSON.stringify(outcome), run.id);
+    // Its outcome is stored, so its output files are no longer needed to recover it.
+    this.removeRunFiles({ id: run.id, attempt: run.attempt + 1 });
     this.hooks.afterRunnerResult?.();
     run = this.store.run(run.id) as StoredRun;
     return this.finish(run, lease, problem);
   }
 
-  /** Records a run in flight as stopped by quit, once: failed, with no cost row (its spend is unknown) and no done
-   *  mail; its slot is not run again. */
+  /** Records a run in flight whose CLI was never started as stopped by quit, once: failed, with no cost row (nothing
+   *  was spent) and no done mail; its slot is not run again. */
   private recordStopped(flight: Flight, why: string): StoredRun['state'] {
     if (flight.recorded) return 'failed';
     flight.recorded = true;
     this.guarded(flight.lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, cost_state = 'none', cost_reason = ?, mail_state = 'none', ended_at = ? WHERE id = ?",
-      `${STOPPED_BY_QUIT}: ${why}; the slot is not run again`, 'stopped by quit before the CLI reported its cost, so what it spent is unknown', this.now(), flight.runId);
+      `${STOPPED_BY_QUIT}: ${why}; the slot is not run again`, 'stopped by quit before its CLI was started, so nothing was spent', this.now(), flight.runId);
     this.stopped.push({ taskId: flight.taskId, runId: flight.runId, slot: flight.slot, agentId: flight.agentId, ranMs: this.now() - flight.startedAt });
     return 'failed';
   }
@@ -578,70 +838,84 @@ export class Scheduler {
    *  when it is, the pause is reported and god is told (once). */
   private paused(def: ScheduledTask, report: TickReport, problem: (error: string) => void): boolean {
     const unrecorded = unrecordedRuns(this.store, def.id);
-    if (unrecorded.length < MAX_UNRECORDED_RUNS) return false;
-    const runs = unrecorded.map((r) => r.id);
-    report.paused.push({ taskId: def.id, runs, reason: `task ${def.id}: paused, because ${runs.length} of its runs (${runs.join(', ')}) have spent and their cost rows could not be written; `
-      + 'no run of it starts until they are recorded, which is tried on every tick' });
-    try { this.notifyPaused(def, unrecorded); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
+    if (unrecordedCount(this.store, def.id) < MAX_UNRECORDED_RUNS) return false;
+    const runs = [...new Set([...unrecorded, ...lostRuns(this.store, def.id)].map((r) => r.id))];
+    const lost = lostRuns(this.store, def.id).reduce((n, r) => n + r.lostAttempts, 0);
+    report.paused.push({ taskId: def.id, runs, lost, reason: lost
+      ? `task ${def.id}: paused, because ${lost} attempts of its runs (${runs.join(', ')}) ended with unknown spend, which can never be recorded: re-save the task's definition file to resume it`
+      : `task ${def.id}: paused, because ${runs.length} of its runs (${runs.join(', ')}) have spent and their cost rows could not be written; no run of it starts until they are recorded, which is tried on every tick` });
+    try { this.notifyPaused(def, lost || !unrecorded.length ? lostRuns(this.store, def.id) : unrecorded, lost); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
     return true;
   }
 
   /**
-   * For a normal quit: no runner starts from now on, and the process group of every run this scheduler's runners are
-   * working on is sent SIGTERM, then SIGKILL after `termGraceMs` if anything in it is left. Resolves once every such
-   * run has been recorded (as stopped by quit, unless its CLI finished first), or after `waitMs`, with the runs it
-   * stopped. A run cannot yet outlive the app: its CLI's result is read from a pipe the app holds.
+   * For a normal quit: no runner starts and no CLI is launched from now on. A run whose CLI has been launched is left
+   * running: its CLI writes its result to its output files, and the next start reads it there (recover). A run whose
+   * runner has not launched its CLI is waited for, within `waitMs`, and recorded as stopped by quit when its launch is
+   * refused or the bound runs out first. Resolves with the runs stopped.
    */
-  async stopForQuit(o: { termGraceMs?: number; waitMs?: number } = {}): Promise<StoppedRun[]> {
+  async stopForQuit(o: { waitMs?: number } = {}): Promise<StoppedRun[]> {
     this.quitting = true;
-    const signal = (sig: NodeJS.Signals): void => { for (const f of this.flights.values()) signalFlight(f, sig); };
-    const until = async (done: () => boolean, ms: number): Promise<void> => {
-      const end = Date.now() + ms;
-      while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
-    };
-    const waitMs = o.waitMs ?? 5000;
-    const start = Date.now();
-    signal('SIGTERM');
-    await until(() => this.flights.size === 0, Math.min(o.termGraceMs ?? 2000, waitMs));
-    if (this.flights.size) signal('SIGKILL');
-    await until(() => this.flights.size === 0, Math.max(0, waitMs - (Date.now() - start)));
-    // A run still in flight when the bound runs out (a runner that has not reported a process, or a group that has
-    // not ended) is recorded now, so the next start neither adopts it nor starts it again; any CLI of it that a later
-    // start still finds by its launch marker is stopped then (sweepQuitSurvivors).
+    const unlaunched = (): Flight[] => [...this.flights.values()].filter((f) => !f.launched && !f.recorded);
+    const end = Date.now() + (o.waitMs ?? 5000);
+    while (unlaunched().length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    // A runner that has not launched its CLI when the bound runs out never will (its launch is refused), so its run
+    // is recorded now, and the next start neither adopts it nor starts it again.
+    for (const f of unlaunched()) {
+      clearInterval(f.beat);
+      try { this.recordStopped(f, 'the app quit before the run\'s CLI was started'); } catch { /* the store may be closing */ }
+    }
+    // Launched runs are left to their CLIs: their heartbeat stops and their lease is given up, since this scheduler is
+    // going; the next start judges them by their process and their output files. Anything this scheduler would still
+    // write for them is refused, as it no longer holds their lease.
     for (const f of this.flights.values()) {
       clearInterval(f.beat);
-      try { this.recordStopped(f, f.proc ? 'the app quit while the run\'s CLI was working, and its process group was killed' : 'the app quit before the run\'s CLI was reported started'); } catch { /* the store may be closing */ }
+      try { releaseLease(this.store, f.lease); } catch { /* the store is closing; the lease is judged by its holder */ }
     }
     return this.stopped.slice();
   }
 
   /**
    * At start: a run a quit recorded as stopped whose CLI may still be alive (its launch marker was written) is looked
-   * in the process table, and a process found holding the marker, which names that run's launch and no other, is
-   * killed. Returns what was killed.
+   * for in the process table, once, and a process holding the marker as whole arguments (it names that run's launch
+   * and no other) is killed with its group. The app's own process and process group are never signalled: the CLI was
+   * started in a group of its own. Returns what was killed.
    */
   async sweepQuitSurvivors(): Promise<Array<{ runId: string; pid: number }>> {
     const runs = this.store.runs().filter((r) => r.state === 'failed' && r.failure?.startsWith(STOPPED_BY_QUIT) && r.runnerMarker);
     if (!runs.length) return [];
     let rows: GroupProcRow[];
     try { rows = await (this.o.processTable ?? probeProcessGroups)(); } catch { return []; }
+    const ownGroup = rows.find((r) => r.pid === process.pid)?.pgid ?? null;
+    const kill = this.o.kill ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
     const killed: Array<{ runId: string; pid: number }> = [];
     for (const r of runs) {
       const marker = r.runnerMarker as string;
       for (const row of rows) {
-        if (row.pid === process.pid || !` ${row.commandLine} `.includes(` ${marker}`)) continue;
-        try { process.kill(row.pgid !== undefined && row.pgid !== null && row.pgid > 1 ? -row.pgid : row.pid, 'SIGKILL'); killed.push({ runId: r.id, pid: row.pid }); } catch { /* gone */ }
+        if (row.pid === process.pid || (ownGroup !== null && row.pgid === ownGroup) || !` ${row.commandLine} `.includes(` ${marker}`)) continue;
+        try { kill(row.pgid !== undefined && row.pgid !== null && row.pgid > 1 ? -row.pgid : row.pid, 'SIGKILL'); killed.push({ runId: r.id, pid: row.pid }); } catch { /* gone */ }
       }
+      // Looked for once: the marker is cleared whether or not a process held it.
+      this.store.db.prepare('UPDATE scheduler_runs SET runner_marker = NULL WHERE id = ?').run(r.id);
     }
     return killed;
   }
 
   /** Tells god, once per pause, that the task is paused: from the seat's outbox, under an id derived from the run
    *  that paused it, so a later tick finds it there (or filed under .sent) and does not write it again. */
-  private notifyPaused(def: ScheduledTask, unrecorded: StoredRun[]): void {
+  private notifyPaused(def: ScheduledTask, unrecorded: StoredRun[], lost: number): void {
     const last = unrecorded[unrecorded.length - 1];
-    const id = `${new Date(last.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-paused-${last.id}`;
+    const id = `${new Date(last.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-paused-${lost ? 'lost-' : ''}${last.id}`;
     if (mailWritten(join(this.o.hiveRoot, 'agents', def.agentId, 'outbox'), id)) return;
+    if (lost) {
+      // Spend that could not be known has no row to write later: only the operator can resume the task.
+      const body = [
+        `The scheduled task ${def.id} is paused: ${lost} runs ended with unknown spend; re-save the task's definition file to resume.`,
+        ...unrecorded.map((r) => `- ${r.id} (slot ${r.slot}): ${r.lostReason ?? 'no reason stored'}`),
+      ].join('\n');
+      writeOutboxMessage(this.o.hiveRoot, def.agentId, { id, to: 'god', act: 'inform', subject: `Scheduled task ${def.id} paused: runs ended with unknown spend`, body, created_at: new Date(this.now()).toISOString() });
+      return;
+    }
     const body = [
       `The scheduled task ${def.id} is paused: ${unrecorded.length} of its runs have spent, and their cost rows could not be written to the cost ledger.`,
       ...unrecorded.map((r) => `- ${r.id} (slot ${r.slot}): ${r.effectsError ?? 'no reason stored'}`),
@@ -734,6 +1008,22 @@ function unrecordedRuns(store: SchedulerStore, taskId: string): StoredRun[] {
   return store.runs(taskId).filter((r) => r.state === 'ran' && r.costState === 'pending' && r.effectsError !== null);
 }
 
+/** Every run with attempts whose spend could not be known, for the task board. */
+export function lostSpendOf(store: SchedulerStore): Array<{ taskId: string; runId: string; reason: string }> {
+  return store.runs().filter((r) => r.lostAttempts > 0).map((r) => ({ taskId: r.taskId, runId: r.id, reason: r.lostReason ?? '' }));
+}
+
+/** The task's runs with attempts whose spend could not be known (lost_attempts). */
+function lostRuns(store: SchedulerStore, taskId: string): StoredRun[] {
+  return store.runs(taskId).filter((r) => r.lostAttempts > 0);
+}
+
+/** How many of the task's run attempts spent without a cost row: runs whose row the ledger refused, and attempts whose
+ *  spend could not be known. */
+function unrecordedCount(store: SchedulerStore, taskId: string): number {
+  return unrecordedRuns(store, taskId).length + lostRuns(store, taskId).reduce((n, r) => n + r.lostAttempts, 0);
+}
+
 /** The task's newest run, when its slot lies after `now`. */
 function newestAhead(store: SchedulerStore, taskId: string, now: number): { slot: string; slotAt: number } | null {
   const r = store.db.prepare('SELECT slot, slot_at FROM scheduler_runs WHERE task_id = ? ORDER BY slot_at DESC LIMIT 1').get(taskId) as Record<string, unknown> | undefined;
@@ -749,6 +1039,9 @@ export interface SchedulerStatus {
   openRuns: Array<Pick<StoredRun, 'id' | 'taskId' | 'slot' | 'state' | 'attempt' | 'runner' | 'effectsError' | 'notBefore'>>;
   /** Tasks paused because their runs' cost rows could not be written (see TickReport.paused), with those runs. */
   paused: Array<{ taskId: string; runs: string[] }>;
+  /** Runs with attempts whose spend could not be known (their CLI ended or was stopped without a result, or the result
+   *  could not be read): no cost row is written for them, and they count toward the pause. */
+  lostSpend: Array<{ taskId: string; runId: string; slot: string; attempts: number; reason: string }>;
   /** Tasks whose newest run a quit stopped (stopForQuit): its spend is unknown and its slot is not run again. */
   stoppedByQuit: Array<{ taskId: string; runId: string; slot: string; failure: string }>;
 }
@@ -761,9 +1054,10 @@ export function schedulerStatus(store: SchedulerStore, o: { now?: number; startT
     openRuns: store.runs().filter((r) => r.state !== 'done' && r.state !== 'failed')
       .map((r) => ({ id: r.id, taskId: r.taskId, slot: r.slot, state: r.state, attempt: r.attempt, runner: r.runner, effectsError: r.effectsError, notBefore: r.notBefore })),
     paused: store.tasks().flatMap((t) => {
-      const runs = unrecordedRuns(store, t.def.id).map((r) => r.id);
-      return runs.length >= MAX_UNRECORDED_RUNS ? [{ taskId: t.def.id, runs }] : [];
+      const runs = [...new Set([...unrecordedRuns(store, t.def.id), ...lostRuns(store, t.def.id)].map((r) => r.id))];
+      return unrecordedCount(store, t.def.id) >= MAX_UNRECORDED_RUNS ? [{ taskId: t.def.id, runs }] : [];
     }),
+    lostSpend: store.runs().filter((r) => r.lostAttempts > 0).map((r) => ({ taskId: r.taskId, runId: r.id, slot: r.slot, attempts: r.lostAttempts, reason: r.lostReason ?? '' })),
     stoppedByQuit: store.tasks().flatMap((t) => {
       const last = store.runs(t.def.id).pop();
       return last && last.state === 'failed' && last.failure?.startsWith(STOPPED_BY_QUIT) ? [{ taskId: t.def.id, runId: last.id, slot: last.slot, failure: last.failure }] : [];

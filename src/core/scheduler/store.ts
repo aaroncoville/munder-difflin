@@ -25,7 +25,7 @@ import type { ScheduledTask } from './task';
 export const CORE_DB_FILE = 'core.db';
 
 /** The schema version of the scheduler's tables this code writes. */
-export const SCHEDULER_SCHEMA_VERSION = 3;
+export const SCHEDULER_SCHEMA_VERSION = 4;
 
 /** What a core module declares about its part of core.db and of the hive. */
 export interface CoreModuleDeclaration {
@@ -104,6 +104,12 @@ const MIGRATIONS: ReadonlyArray<string | ((db: DatabaseSync) => void)> = [
   (db) => addMissingColumns(db, 'scheduler_runs', RUNNER_COLUMNS),
   // Version 3: the earliest time a run may start, for a run re-queued until a usage limit resets.
   (db) => addMissingColumns(db, 'scheduler_runs', [['not_before', 'INTEGER']]),
+  // Version 4: attempts whose spend could not be known, and why; and when each task's definition file was last
+  // written, so a re-save of it can be told.
+  (db) => {
+    addMissingColumns(db, 'scheduler_runs', [['lost_attempts', 'INTEGER'], ['lost_reason', 'TEXT']]);
+    addMissingColumns(db, 'scheduler_tasks', [['def_mtime', 'INTEGER']]);
+  },
 ];
 
 /** A core.db path that may not be used, or a database that may not be opened. */
@@ -181,6 +187,9 @@ export interface StoredRun {
   effectsError: string | null;
   /** The earliest time the run may start (epoch ms): set on a run re-queued until a usage limit resets. */
   notBefore: number | null;
+  /** How many of the run's attempts spent what could not be known (no cost row), and why the last one did. */
+  lostAttempts: number;
+  lostReason: string | null;
 }
 
 /** A runner's process, recorded so that a later scheduler can tell whether it is still running. */
@@ -202,6 +211,8 @@ function toRun(r: Row): StoredRun {
     runnerMarker: (r.runner_marker as string | null) ?? null,
     effectsError: (r.effects_error as string | null) ?? null,
     notBefore: num(r.not_before),
+    lostAttempts: Number(r.lost_attempts ?? 0),
+    lostReason: (r.lost_reason as string | null) ?? null,
   };
 }
 
@@ -227,9 +238,21 @@ export class SchedulerStore {
 
   /** Stores a task definition (already checked by importTaskDefinition), replacing an earlier one with its id. When
    *  the task was first stored is kept: no slot before it is ever run. */
-  putTask(def: ScheduledTask, now = Date.now()): void {
-    this.db.prepare(`INSERT INTO scheduler_tasks (id, definition, created_at, updated_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT (id) DO UPDATE SET definition = excluded.definition, updated_at = excluded.updated_at`).run(def.id, JSON.stringify(def), now, now);
+  putTask(def: ScheduledTask, now = Date.now(), fileMtime: number | null = null): void {
+    this.db.prepare(`INSERT INTO scheduler_tasks (id, definition, created_at, updated_at, def_mtime) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET definition = excluded.definition, updated_at = excluded.updated_at, def_mtime = excluded.def_mtime`).run(def.id, JSON.stringify(def), now, now, fileMtime);
+  }
+
+  /** When the task's definition file was last written, as stored with it; null when not known. */
+  taskFileMtime(id: string): number | null {
+    const r = this.db.prepare('SELECT def_mtime FROM scheduler_tasks WHERE id = ?').get(id) as Row | undefined;
+    return r && r.def_mtime !== null && r.def_mtime !== undefined ? Number(r.def_mtime) : null;
+  }
+
+  /** Clears the count of the task's attempts whose spend could not be known (their reasons are kept), lifting a pause
+   *  they caused. */
+  resetLost(taskId: string): void {
+    this.db.prepare('UPDATE scheduler_runs SET lost_attempts = 0 WHERE task_id = ? AND lost_attempts > 0').run(taskId);
   }
 
   /** Removes a task's definition, so it is no longer ticked; its runs are kept as a record. */

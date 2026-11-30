@@ -131,3 +131,24 @@ test('a scheduler that is switched on but did not start is shown on the notice l
   b.push({ failing: null, seq: 2 });
   assert.doesNotMatch(shown(b.view), /did not start/);
 });
+
+test('a scheduled run whose spend could not be known is shown on the notice line, with its task and reason', async () => {
+  const b = board();
+  await b.answer({ failing: null, seq: 1, scheduledLost: [{ taskId: 'daily-scan', runId: 'r-1', reason: 'attempt 1: its result could not be read' }] });
+  assert.match(shown(b.view), /Scheduled run r-1 of daily-scan spent what could not be recorded/);
+  assert.ok(shown(b.view).includes('its result could not be read'));
+});
+
+test('a scheduled run whose CLI cannot be confirmed as still going is shown on the notice line', async () => {
+  const b = board();
+  await b.answer({ failing: null, seq: 1, scheduledUnconfirmed: [{ taskId: 'daily-scan', runId: 'r-1', since: 5 }] });
+  assert.match(shown(b.view), /Scheduled task daily-scan: cannot confirm whether its run is still going/);
+  b.push({ failing: null, seq: 2 });
+  assert.doesNotMatch(shown(b.view), /cannot confirm/);
+});
+
+test('a scheduled task paused by runs whose spend is unknown says how to resume it', async () => {
+  const b = board();
+  await b.answer({ failing: null, seq: 1, scheduledPaused: [{ taskId: 'daily-scan', runs: ['r-1'], lost: 2 }] });
+  assert.match(shown(b.view), /Scheduled task daily-scan is paused: 2 runs ended with unknown spend; re-save its definition to resume/);
+});

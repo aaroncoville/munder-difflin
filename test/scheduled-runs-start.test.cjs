@@ -30,6 +30,8 @@ function deps(t, more = {}) {
         appendLog: (e) => logged.push(e),
         scheduledRunSeat: () => { throw new Error('no seat'); },
         setScheduledPaused: () => {},
+        setScheduledLost: () => {},
+        setScheduledUnconfirmed: () => {},
         setSchedulerNotStarted: (why) => notStarted.push(why),
       },
       openStore: () => { throw new Error('core.db: its scheduler tables are at schema version 9, newer than version 3'); },
@@ -59,4 +61,89 @@ test('Given the setting off, when the app starts the scheduler, then nothing is 
   assert.equal(startScheduledRuns(d), null);
   assert.equal(opened, 0);
   assert.deepEqual(notStarted, []);
+});
+
+test('Given the setting on, when the app starts the scheduler, then the run output folder is registered as private and made readable by its owner only', (t) => {
+  const registered = [];
+  const { d } = deps(t, { registerPrivateDir: (dir, what) => registered.push([dir, what]) });
+  startScheduledRuns(d);
+  const { runFilesDir } = loadTs('src/main/scheduledRuns.ts').scheduledRunsFolders(d.userData, d.hive.root());
+  assert.ok(registered.some(([dir]) => dir === runFilesDir), 'registered as a private folder');
+  assert.equal(fs.statSync(runFilesDir).mode & 0o777, 0o700);
+});
+
+test('Given the setting on, when the scheduler builds its runner, then the seat writes the CLI\'s output to files in the run output folder', async (t) => {
+  const S = loadTs('src/core/scheduler/store.ts');
+  const seats = [];
+  const { d } = deps(t, {
+    openStore: (root) => { const s = S.openSchedulerStore({ path: path.join(path.dirname(root), 'state', 'core.db'), hiveRoots: [root] }); t.after(() => s.close()); return s; },
+    makeRunner: (seat) => { seats.push(seat); return async () => { throw new Error('not run'); }; },
+  });
+  d.hive.scheduledRunSeat = () => ({ hiveRoot: d.hive.root(), settingsDir: '/s' });
+  const service = startScheduledRuns(d);
+  await service.ready;
+  await service.stop(0);
+  const { runFilesDir } = loadTs('src/main/scheduledRuns.ts').scheduledRunsFolders(d.userData, d.hive.root());
+  assert.equal(seats.length, 1);
+  assert.equal(seats[0].outputDir, runFilesDir);
+});
+
+// Each hive keeps its runs' output in a folder of its own, so a run of one hive can never be recorded from another
+// hive's files, even with the same task, slot and attempt (the run id is derived from those alone).
+test('Given two hives with the same task and slot left running, when each starts its scheduler, then each reads only its own output folder, and one hive\'s complete result is never recorded as the other\'s', async (t) => {
+  const S = loadTs('src/core/scheduler/store.ts');
+  const { headlessOutputFiles } = loadTs('src/core/headlessSeat.ts');
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-two-hives-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const userData = path.join(base, 'app');
+  const def = (hive) => ({ id: 'daily-scan', agentId: 'a1', prompt: 'p', schedule: { daily: '07:19' }, model: 'm', maxBudgetUsd: 3, outputFile: path.join(hive, 'out.md'), cwd: hive, roots: [] });
+  const hives = ['A', 'B'].map((n) => {
+    const root = path.join(base, n);
+    fs.mkdirSync(path.join(root, 'agents', 'a1', 'outbox'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'cost-ledger.jsonl'), '');
+    const store = S.openSchedulerStore({ path: path.join(base, `${n}-state`, 'core.db'), hiveRoots: [root] });
+    store.putTask(def(root), Date.now() - 86_400_000);
+    store.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, attempt, started_at, runner_pid, runner_pgid, runner_host)
+      VALUES ('r-same', 'daily-scan', '2026-11-21T07:19', 1, 'running', ?, 1, 1, ?, 4194999, 4194999, 'h')`).run(JSON.stringify(def(root)), Date.now() - 60_000);
+    store.close();
+    return root;
+  });
+  const folders = hives.map((h) => loadTs('src/main/scheduledRuns.ts').scheduledRunsFolders(userData, h).runFilesDir);
+  assert.notEqual(folders[0], folders[1]);
+  const calls = { A: 0, B: 0 };
+  const start = (root, n) => {
+    const { d } = deps(t, {
+      userData,
+      openStore: (r) => S.openSchedulerStore({ path: path.join(base, `${n}-state`, 'core.db'), hiveRoots: [r] }),
+      makeRunner: () => async () => { calls[n]++; throw new Error('no CLI here'); },
+    });
+    d.hive.root = () => root;
+    d.hive.scheduledRunSeat = () => ({});
+    return startScheduledRuns(d);
+  };
+  const a = start(hives[0], 'A');
+  await a.ready;
+  await a.stop(0);
+  const files = headlessOutputFiles(folders[0], 'r-same.a1');
+  fs.writeFileSync(files.stdout, `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'A', session_id: 's-A', total_cost_usd: 2.75 })}\n`);
+  fs.writeFileSync(files.stderr, '');
+  const b = start(hives[1], 'B');
+  await b.ready;
+  await b.stop(0);
+  const check = S.openSchedulerStore({ path: path.join(base, 'B-state', 'core.db'), hiveRoots: [hives[1]] });
+  t.after(() => check.close());
+  const run = check.run('r-same');
+  assert.notEqual(run.state, 'done', 'B did not take A\'s result');
+  assert.equal(fs.readFileSync(path.join(hives[1], 'cost-ledger.jsonl'), 'utf8'), '', 'and wrote no cost row from it');
+  assert.ok(fs.existsSync(files.stdout), 'A\'s file is untouched');
+});
+
+test('Given an output folder already there that others can read, or a link in its place, when the app starts the scheduler, then it does not start, and says why', (t) => {
+  for (const spoil of [(dir) => { fs.mkdirSync(dir, { recursive: true }); fs.chmodSync(dir, 0o755); }, (dir, base) => { const real = path.join(base, 'real-out'); fs.mkdirSync(real, { mode: 0o700 }); fs.mkdirSync(path.dirname(dir), { recursive: true }); fs.symlinkSync(real, dir); }]) {
+    const { d, notStarted } = deps(t);
+    const { runFilesDir } = loadTs('src/main/scheduledRuns.ts').scheduledRunsFolders(d.userData, d.hive.root());
+    spoil(runFilesDir, path.dirname(d.userData));
+    assert.equal(startScheduledRuns(d), null);
+    assert.match(notStarted[0] ?? '', /not a private folder/);
+  }
 });

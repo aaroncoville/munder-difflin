@@ -13,15 +13,17 @@
  *    (the scheduler claims only the latest slot at or before now). Ticks may overlap, so a long run never holds back
  *    another task's slot; the scheduler never starts a task one of its ticks is still running.
  * Its handle exists before anything runs, and stop() is safe at any moment: it ends ticking, waits a bounded time for
- * the ticks going on to finish their writes, and closes the store. It does not wait for, or stop, a run's CLI.
- * Definitions are read once, at start; a changed definition takes effect when the scheduler is next started.
+ * runs whose CLI is about to start (recording those that do not, as stopped by quit), and closes the store. A run
+ * whose CLI has started is left running: its CLI writes its result to files, and the next start records it.
+ * Definitions are read at start, and a definition file re-saved since is taken again on the next tick; a file removed
+ * is taken out at the next start.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeOutboxMessage } from '../headlessStream';
 import type { GroupProcRow } from '../processGroups';
 import { sweepLaunchSettings } from './headlessRunner';
-import { Scheduler, type Runner } from './scheduler';
+import { lostSpendOf, Scheduler, type Runner } from './scheduler';
 import type { SchedulerStore } from './store';
 import { importTaskDefinition } from './task';
 
@@ -55,7 +57,14 @@ export interface SchedulerServiceOptions {
   runner: () => Runner;
   /** Told after every tick which tasks are paused because their runs' cost rows could not be written, for the task
    *  board. */
-  onPaused?: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+  onPaused?: (paused: Array<{ taskId: string; runs: string[]; lost: number }>) => void;
+  /** Told after every tick which runs spent what could not be known (no cost row), for the task board. */
+  onLost?: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
+  /** Told after every tick which runs left running have had a CLI that could be neither confirmed as running nor as
+   *  gone for a while (TickReport.unconfirmed), so the board can say so; an empty list once none has. */
+  onUnconfirmed?: (unconfirmed: Array<{ taskId: string; runId: string; since: number }>) => void;
+  /** The private folder the runner's CLI writes its output files to (Scheduler runFilesDir). */
+  runFilesDir?: string;
   /** Told why the scheduler did not start, when it is on but cannot start (core.db cannot be opened). */
   onNotStarted?: (why: string) => void;
   /** Where the service reports what it did (log rows with a `kind`). */
@@ -72,13 +81,16 @@ export interface SchedulerService {
   ready: Promise<void>;
   /** One tick now (the timer's own). Nothing, once stopped. */
   tick: () => Promise<void>;
-  /** Stops ticking, waits up to `graceMs` (SCHEDULER_STOP_GRACE_MS) for the ticks going on, then closes the store.
-   *  Safe to call at any moment, and more than once. */
+  /** Stops ticking, waits up to `graceMs` (SCHEDULER_STOP_GRACE_MS) for runs whose CLI is about to start, then
+   *  closes the store. Safe to call at any moment, and more than once. */
   stop: (graceMs?: number) => Promise<void>;
 }
 
-/** Reads the task folder into the store; returns nothing, reporting each refused file through `log`. */
-function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: number): void {
+/** Reads the task folder into the store, reporting each refused file through `log` (once per version of the file).
+ *  A stored task whose file has been re-saved (its content or its time changed) is taken again, and the count of its
+ *  attempts whose spend could not be known is reset: re-saving the file is how the operator, who alone can write the
+ *  folder, resumes a task paused by them. With `remove`, a stored task whose file is gone is removed. */
+function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: number, refused: Map<string, number>, remove: boolean): void {
   let names: string[];
   try {
     names = readdirSync(o.tasksDir).filter((n) => n.endsWith('.json')).sort();
@@ -89,19 +101,28 @@ function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: numbe
   const kept = new Set<string>();
   for (const name of names) {
     const file = join(o.tasksDir, name);
+    let mtime = 0;
     try {
+      mtime = statSync(file).mtimeMs;
       const def = importTaskDefinition(readFileSync(file, 'utf8'), { ceilingUsd: o.settings.ceilingUsd });
-      store.putTask(def, now);
       kept.add(def.id);
+      refused.delete(file);
+      const stored = store.getTask(def.id);
+      const storedMtime = stored ? store.taskFileMtime(def.id) : null;
+      if (stored && JSON.stringify(stored) === JSON.stringify(def) && storedMtime === mtime) continue;
+      // A file stored before its time was kept is not counted as re-saved.
+      if (stored && storedMtime !== null) store.resetLost(def.id);
+      store.putTask(def, now, mtime);
     } catch (e) {
-      o.log({ kind: 'scheduler-task-refused', file, reason: (e as Error).message });
+      if (refused.get(file) !== mtime) o.log({ kind: 'scheduler-task-refused', file, reason: (e as Error).message });
+      refused.set(file, mtime);
     }
   }
-  for (const t of store.tasks()) if (!kept.has(t.def.id)) store.removeTask(t.def.id);
+  if (remove) for (const t of store.tasks()) if (!kept.has(t.def.id)) store.removeTask(t.def.id);
 }
 
-/** How long stop() waits for the ticks going on to finish their own writes before it closes the store. It never waits
- *  for a run's CLI: a run in flight when the app quits keeps running. */
+/** How long stop() waits for runs whose CLI is about to start before it closes the store. It never waits for a
+ *  run's CLI: a run whose CLI has started keeps running when the app quits. */
 export const SCHEDULER_STOP_GRACE_MS = 5000;
 
 /** Starts the scheduler when its setting is on, and returns its handle at once, before anything runs, so the caller
@@ -127,8 +148,8 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
   }
   let stopped = false;
   let timer: unknown = null;
-  const active = new Set<Promise<void>>();
   let lastLogged = '';
+  const refused = new Map<string, number>();
   let scheduler: Scheduler | null = null;
 
   // Ticks may overlap: a run that takes longer than the timer's period must not hold back other tasks' slots. The
@@ -138,8 +159,12 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
     const s = scheduler;
     const p = (async () => {
       try {
+        // A definition re-saved since the last tick is taken now (and lifts a pause for lost spend).
+        loadTasks(o, store, now(), refused, false);
         const r = await s.tick();
-        try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs }))); } catch { /* the board is told on the next tick */ }
+        try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs, lost: p.lost }))); } catch { /* the board is told on the next tick */ }
+        try { if (o.onLost && !stopped) o.onLost(lostSpendOf(store)); } catch { /* the board is told on the next tick */ }
+        try { o.onUnconfirmed?.(r.unconfirmed.map((u) => ({ taskId: u.taskId, runId: u.runId, since: u.since }))); } catch { /* the board is told on the next tick */ }
         const row = { ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused };
         // A state that lasts (a run waiting for a limit to reset, a paused task, a clock ahead) is logged when it
         // starts and when it changes, not on every tick.
@@ -150,25 +175,27 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
         if (!stopped) o.log({ kind: 'scheduler-tick-failed', reason: (e as Error).message });
       }
     })();
-    active.add(p);
-    void p.finally(() => active.delete(p));
     return p;
   };
 
   const ready = (async () => {
     try {
-      loadTasks(o, store, now());
+      loadTasks(o, store, now(), refused, true);
       const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;
-      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable });
+      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable, runFilesDir: o.runFilesDir });
       const survivors = await scheduler.sweepQuitSurvivors();
       if (survivors.length) o.log({ kind: 'scheduler-quit-survivors-stopped', runs: survivors });
       if (stopped) return;
       timer = (o.setInterval ?? setInterval)(() => tick(), o.tickMs ?? SCHEDULER_TICK_MS);
       await tick();
     } catch (e) {
-      if (!stopped) o.log({ kind: 'scheduler-not-started', reason: (e as Error).message });
+      if (!stopped) {
+        const reason = (e as Error).message;
+        o.log({ kind: 'scheduler-not-started', reason });
+        try { o.onNotStarted?.(reason); } catch { /* best effort */ }
+      }
     }
   })();
 
@@ -179,8 +206,8 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       if (stopped) return;
       stopped = true;
       if (timer !== null) (o.clearInterval ?? ((h) => clearInterval(h as NodeJS.Timeout)))(timer);
-      // Runs in flight are stopped and recorded before the store closes, so none is left "running" for the next start
-      // to adopt or run again.
+      // A run whose CLI has started is left running: the CLI writes its result to its output files, and the next start
+      // records it. A run whose CLI has not started is not started, and is recorded so before the store closes.
       const quit = scheduler ? await scheduler.stopForQuit({ waitMs: graceMs }) : [];
       if (quit.length) {
         try {
@@ -189,7 +216,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
             id: `${at.replace(/[:.]/g, '-')}-scheduled-quit-${quit[0].runId}`, to: 'god', act: 'inform', created_at: at,
             subject: `Scheduled runs stopped by quit: ${quit.map((q) => q.taskId).join(', ')}`,
             body: [
-              'The app quit while these scheduled runs were working, so their CLIs were stopped. What they spent is unknown (no cost row), and their slots are not run again.',
+              'The app quit before these scheduled runs had started their CLIs, so they were not started. Nothing was spent, and their slots are not run again.',
               ...quit.map((q) => `- task ${q.taskId}, run ${q.runId} (slot ${q.slot}), ran ${Math.round(q.ranMs / 1000)} s`),
             ].join('\n'),
           });
@@ -197,12 +224,8 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
           o.log({ kind: 'scheduler-quit-mail-failed', reason: (e as Error).message });
         }
       }
-      let late: NodeJS.Timeout | undefined;
-      await Promise.race([
-        Promise.allSettled([ready, ...active]),
-        new Promise<void>((r) => { late = setTimeout(r, graceMs); }),
-      ]);
-      clearTimeout(late);
+      // A tick still going is waiting on a CLI, or on a read that ends shortly; the writes it makes are synchronous,
+      // so the store can close between them, and anything it would still write is judged at the next start.
       store.close();
     },
   };

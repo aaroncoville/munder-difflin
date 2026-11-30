@@ -256,3 +256,33 @@ test('a scheduler that did not start reaches the window with the cost rows\' sta
   hive.setSchedulerNotStarted(null);
   assert.deepEqual(seen.at(-1), { failing: null, seq: 2 });
 });
+
+test('scheduled runs whose spend could not be known reach the window with the cost rows\' status, once per change', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-cost-lost-')));
+  const seen = [];
+  const hive = new HiveManager(() => home, (channel, payload) => { if (channel === 'hive:costLedgerStatus') seen.push(payload); });
+  hive.ensureHive();
+  t.after(async () => { hive.flushCostLedger(0); await allCommitsIdle(); fs.rmSync(home, { recursive: true, force: true }); });
+  const lost = [{ taskId: 'daily-scan', runId: 'r-1', reason: 'attempt 1: its result could not be read' }];
+  hive.setScheduledLost(lost);
+  assert.deepEqual(hive.costLedgerStatus(), { failing: null, seq: 1, scheduledLost: lost });
+  hive.setScheduledLost([...lost]);
+  assert.equal(seen.length, 1);
+  hive.setScheduledLost([]);
+  assert.deepEqual(seen.at(-1), { failing: null, seq: 2 });
+});
+
+test('scheduled runs whose CLI cannot be confirmed reach the window with the cost rows\' status, once per change', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-cost-unsure-')));
+  const seen = [];
+  const hive = new HiveManager(() => home, (channel, payload) => { if (channel === 'hive:costLedgerStatus') seen.push(payload); });
+  hive.ensureHive();
+  t.after(async () => { hive.flushCostLedger(0); await allCommitsIdle(); fs.rmSync(home, { recursive: true, force: true }); });
+  const unsure = [{ taskId: 'daily-scan', runId: 'r-1', since: 5 }];
+  hive.setScheduledUnconfirmed(unsure);
+  assert.deepEqual(hive.costLedgerStatus(), { failing: null, seq: 1, scheduledUnconfirmed: unsure });
+  hive.setScheduledUnconfirmed([...unsure]);
+  assert.equal(seen.length, 1);
+  hive.setScheduledUnconfirmed([]);
+  assert.deepEqual(seen.at(-1), { failing: null, seq: 2 });
+});

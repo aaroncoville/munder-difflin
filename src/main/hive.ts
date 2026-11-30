@@ -478,9 +478,13 @@ export interface CostLedgerStatus {
   failing: string | null;
   seq: number;
   /** Scheduled tasks paused because their runs' cost rows could not be written (core/scheduler); absent when none. */
-  scheduledPaused?: Array<{ taskId: string; runs: string[] }>;
+  scheduledPaused?: Array<{ taskId: string; runs: string[]; lost?: number }>;
   /** Why the scheduler, switched on, did not start; absent when it started or is off. */
   schedulerNotStarted?: string;
+  /** Scheduled runs that spent what could not be known (no cost row was written for them); absent when none. */
+  scheduledLost?: Array<{ taskId: string; runId: string; reason: string }>;
+  /** Scheduled runs whose CLI could be neither confirmed as running nor as gone for a while (shown on the task board). */
+  scheduledUnconfirmed?: Array<{ taskId: string; runId: string; since: number }>;
 }
 
 /** How long, when the app quits, writing the queued cost rows may take in all, lock waits included. */
@@ -4289,7 +4293,33 @@ export class HiveManager {
   });
 
   /** Scheduled tasks paused because their runs' cost rows could not be written, as the scheduler last reported. */
-  private scheduledPaused: Array<{ taskId: string; runs: string[] }> = [];
+  private scheduledPaused: Array<{ taskId: string; runs: string[]; lost?: number }> = [];
+
+  /** Scheduled runs whose spend could not be known, as the scheduler last reported (shown on the task board). */
+  private scheduledLost: Array<{ taskId: string; runId: string; reason: string }> = [];
+
+  /** Takes the scheduler's runs whose spend could not be known (after each tick) and tells the window when they
+   *  change, on the cost rows' status. */
+  setScheduledLost(lost: ReadonlyArray<{ taskId: string; runId: string; reason: string }>): void {
+    const next = lost.map((l) => ({ taskId: l.taskId, runId: l.runId, reason: l.reason }));
+    if (JSON.stringify(next) === JSON.stringify(this.scheduledLost)) return;
+    this.scheduledLost = next;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
+
+  /** Scheduled runs whose CLI could be neither confirmed as running nor as gone for a while, as the scheduler last
+   *  reported (shown on the task board). */
+  private scheduledUnconfirmed: Array<{ taskId: string; runId: string; since: number }> = [];
+
+  /** Takes the scheduler's unconfirmed runs (after each tick) and tells the window when they change. */
+  setScheduledUnconfirmed(unconfirmed: ReadonlyArray<{ taskId: string; runId: string; since: number }>): void {
+    const next = unconfirmed.map((u) => ({ taskId: u.taskId, runId: u.runId, since: u.since }));
+    if (JSON.stringify(next) === JSON.stringify(this.scheduledUnconfirmed)) return;
+    this.scheduledUnconfirmed = next;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
 
   /** Why the scheduler, switched on, did not start (shown on the task board), or null. */
   private schedulerNotStarted: string | null = null;
@@ -4304,8 +4334,8 @@ export class HiveManager {
 
   /** Takes the scheduler's paused tasks (after each tick) and tells the window when they change, on the cost rows'
    *  status, so the task board shows them on the same notice line. */
-  setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[] }>): void {
-    const next = paused.map((p) => ({ taskId: p.taskId, runs: [...p.runs] }));
+  setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[]; lost?: number }>): void {
+    const next = paused.map((p) => ({ taskId: p.taskId, runs: [...p.runs], ...(p.lost ? { lost: p.lost } : {}) }));
     if (JSON.stringify(next) === JSON.stringify(this.scheduledPaused)) return;
     this.scheduledPaused = next;
     this.costLedgerSeq++;
@@ -4325,6 +4355,8 @@ export class HiveManager {
       failing: this.costLedgerFailing, seq: this.costLedgerSeq,
       ...(this.scheduledPaused.length ? { scheduledPaused: this.scheduledPaused } : {}),
       ...(this.schedulerNotStarted ? { schedulerNotStarted: this.schedulerNotStarted } : {}),
+      ...(this.scheduledLost.length ? { scheduledLost: this.scheduledLost } : {}),
+      ...(this.scheduledUnconfirmed.length ? { scheduledUnconfirmed: this.scheduledUnconfirmed } : {}),
     };
   }
 
