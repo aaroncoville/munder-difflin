@@ -273,3 +273,93 @@ test('Given a complete result the scheduler cannot read, when the run is recover
   assert.ok(fs.existsSync(x.files.stdout), 'the evidence is kept');
   assert.deepEqual(schedulerStatus(x.store, { now: at(1, 9) }).lostSpend.map((l) => l.runId), ['r-left']);
 });
+
+// Whether a run's CLI is still its own has three answers: proven its own (waited for, and the only process ever
+// signalled), proven gone or another process (the attempt is lost and may be started again), and cannot tell (a read
+// failed or timed out, or the start time was never recorded). Cannot tell waits: nothing is signalled and nothing is
+// started, and a wait that lasts is said on the board and to god once.
+const LIVE_PID = 2 ** 22 + 77;
+const LIVE_MARK = '--settings /x/launch-left.json ';
+const LIVE_START = 'ps:Sat Nov 21 08:50:00 2026';
+const liveTable = async () => [{ pid: LIVE_PID, parentPid: 1, pgid: LIVE_PID, commandLine: `claude -p x ${LIVE_MARK}--foo` }];
+const unsure = (t, identity, more, opts = {}) => leftWith(t, { pid: LIVE_PID, startedAt: at(1, 8, 50), now: at(1, 9), timeoutMs: 30 * 60_000, ...opts },
+  { started: LIVE_START, marker: LIVE_MARK, ...identity }, { processTable: liveTable, startTime: () => LIVE_START, bootTime: () => 0, ...more });
+
+for (const [name, identity, more] of [
+  ['the start-time read gives nothing at this start', {}, { startTime: () => null }],
+  ['the process table cannot be read at this start', {}, { processTable: async () => { throw new Error('ps timed out'); } }],
+  ['its start time was never recorded', { started: null }, {}],
+]) {
+  test(`Given a run's CLI listed as running whose identity cannot be told because ${name}, when the scheduler starts, then the run waits: no second attempt, nothing signalled, no attempt counted lost`, LIMIT, async (t) => {
+    const x = unsure(t, identity, more);
+    const r = await x.s.tick();
+    assert.equal(x.calls.length, 0, 'no second attempt beside a CLI that may be alive');
+    assert.deepEqual(x.signalled, []);
+    const [run] = x.store.runs();
+    assert.equal(run.state, 'running');
+    assert.equal(run.attempt, 1);
+    assert.equal(run.lostAttempts ?? 0, 0);
+    assert.match(r.skipped.map((s) => s.reason).join('\n'), /cannot be confirmed/);
+  });
+}
+
+test('Given a run\'s recorded CLI pid that the process table no longer lists, when the scheduler starts, then it is proven gone: the attempt is lost and the second attempt starts', LIMIT, async (t) => {
+  const x = unsure(t, {}, { processTable: async () => [] });
+  await x.s.tick();
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.calls[0].attempt, 2);
+  assert.deepEqual(x.signalled, []);
+});
+
+test('Given a run whose CLI cannot be told for ten minutes, when the scheduler keeps ticking, then the run is reported as unconfirmed and god is told once, and it is never started again', LIMIT, async (t) => {
+  let now = at(1, 9);
+  const x = unsure(t, {}, { startTime: () => null });
+  const s = new Scheduler({ store: x.store, hiveRoot: x.f.hiveRoot, runFilesDir: path.dirname(x.files.stdout), now: () => now, processTable: liveTable, startTime: () => null, bootTime: () => 0,
+    kill: (pid, sig) => x.signalled.push([pid, sig]), runner: async (job) => { x.calls.push(job); return { run: headlessRun(), done: true, doneReason: null }; } });
+  const told = () => mail(x.f).filter((m) => m.to === 'god' && /cannot be confirmed/.test(m.subject));
+  assert.deepEqual((await s.tick()).unconfirmed, []);
+  now = at(1, 9, 9);
+  assert.deepEqual((await s.tick()).unconfirmed, [], 'not before ten minutes');
+  assert.equal(told().length, 0);
+  now = at(1, 9, 10);
+  const r = await s.tick();
+  assert.deepEqual(r.unconfirmed.map((u) => [u.taskId, u.runId, u.since]), [['daily-scan', 'r-left', at(1, 9)]]);
+  now = at(1, 9, 30);
+  assert.equal((await s.tick()).unconfirmed.length, 1);
+  assert.equal(told().length, 1, 'god is told once');
+  assert.equal(x.calls.length, 0);
+  assert.deepEqual(x.signalled, []);
+});
+
+test('Given a CLI whose start time cannot be read when it is launched, when the read answers on a later try, then its start time is recorded', LIMIT, async (t) => {
+  const f = floor(t);
+  const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
+  t.after(() => store.close());
+  store.putTask(taskDef(f), at(0, 6));
+  let reads = 0;
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const s = new Scheduler({ store, hiveRoot: f.hiveRoot, now: () => at(1, 9), processTable: async () => [], startTime: () => (++reads < 3 ? null : LIVE_START),
+    runner: async (job) => { job.onProcess({ pid: LIVE_PID, pgid: LIVE_PID }); await held; return { run: headlessRun(), done: true, doneReason: null }; } });
+  const ticking = s.tick();
+  t.after(async () => { release(); await ticking; });
+  for (let i = 0; i < 60 && store.runs()[0]?.runner?.started !== LIVE_START; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(store.runs()[0].runner?.started, LIVE_START);
+});
+
+test('Given a live CLI with its pid and marker recorded but its start time not (the app stopped between the two writes), and no result, when the scheduler starts, then the run waits and its runner is not called', LIMIT, async (t) => {
+  const marker = '--settings /x/launch-left.json ';
+  const cli = cliWithMarker(t, marker);
+  await new Promise((r) => setTimeout(r, 100));
+  const x = leftWith(t, { pid: cli.pid, startedAt: at(1, 8, 50), now: at(1, 9), timeoutMs: 30 * 60_000 }, { started: null, marker },
+    { processTable: async () => [{ pid: cli.pid, parentPid: 1, pgid: cli.pid, commandLine: `sh -c sleep 30 ${marker}` }], bootTime: () => 0 });
+  await x.s.tick();
+  assert.equal(x.calls.length, 0, 'no second attempt beside the first CLI');
+  assert.deepEqual(x.signalled, []);
+  assert.equal(alive(cli.pid), true);
+  assert.equal(x.store.runs()[0].lostAttempts ?? 0, 0);
+});
+
+// The output bound covers stderr as it covers stdout, in recovery exactly as while the app watches: either file past
+// the bound, or a stderr that cannot be read for a reason other than not being there, fails the run (its cost recorded
+// when the stdout result gives it, no done mail, no retry) and keeps the files to show why.

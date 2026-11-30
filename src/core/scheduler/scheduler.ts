@@ -175,6 +175,18 @@ export interface StoppedRun { taskId: string; runId: string; slot: string; agent
 /** The longest one process start-time read may take (it runs ps on macOS). */
 const START_READ_MS = 500;
 
+/** How many times, and how far apart, a launched CLI's start time is read when a read gives nothing. */
+const START_READ_TRIES = 4;
+const START_RETRY_MS = 1000;
+
+/** How long a run left running may stay unconfirmed (its CLI can be neither proven its own nor proven gone) before
+ *  the board and god are told. */
+export const UNCONFIRMED_TELL_MS = 10 * 60_000;
+
+/** Whether the process recorded as a run's CLI is that CLI: proven its own, proven gone (or another process), or
+ *  not known, because a read failed or timed out, or its start time was never recorded. */
+type CliIdentity = 'own' | 'gone' | 'unknown';
+
 export interface SchedulerOptions {
   store: SchedulerStore;
   /** The hive the cost ledger and the seats' outboxes are in. */
@@ -215,6 +227,9 @@ export interface TickReport {
   ahead: Array<{ taskId: string; slot: string; slotAt: number; reason: string }>;
   /** Tasks paused because MAX_UNRECORDED_RUNS of their runs have spent with their cost rows unwritten: the runs. */
   paused: Array<{ taskId: string; runs: string[]; reason: string; lost: number }>;
+  /** Runs left running whose CLI has been neither proven their own nor proven gone for UNCONFIRMED_TELL_MS or more,
+   *  and since when. They are not started again. */
+  unconfirmed: Array<{ taskId: string; runId: string; since: number }>;
 }
 
 /** The lease was taken over while this holder was still working. */
@@ -305,7 +320,7 @@ export class Scheduler {
 
   /** Resumes every unfinished run and claims and runs every due slot, each task under its lease, all at once. */
   async tick(): Promise<TickReport> {
-    const report: TickReport = { ran: [], skipped: [], errors: [], ahead: [], paused: [] };
+    const report: TickReport = { ran: [], skipped: [], errors: [], ahead: [], paused: [], unconfirmed: [] };
     await Promise.all(this.store.tasks().map((t) => this.tickTask(t.def.id, t.createdAt, report)));
     return report;
   }
@@ -377,13 +392,14 @@ export class Scheduler {
         }
       }
       // With output files, a run left running is judged by its result first, then by whether its own CLI is still
-      // running (pid, start time and launch marker all its own); a process that cannot be proven to be its CLI is
-      // never signalled, and is taken as gone.
+      // running (pid, start time and launch marker all its own). Only a CLI proven its own is ever signalled; only one
+      // proven gone lets the attempt count as lost and the run start again; one that cannot be told is waited for.
       if (run && run.state === 'running' && this.o.runFilesDir) {
         const read = this.readRunResult(run);
         // Output past the bound from a CLI still running (and proven to be the run's own) is stopped as well.
-        if (read.kind === 'over' && run.runner && await this.isOwnCli(run)) this.stopSurvivor(run.runner);
+        if (read.kind === 'over' && run.runner && await this.cliIdentity(run) === 'own') this.stopSurvivor(run.runner);
         if (read.kind !== 'none') {
+          this.unsure.delete(run.id);
           const end = this.recordFromFiles(run, lease, read, problem);
           report.ran.push({ taskId, runId: run.id, slot: run.slot, state: end });
           return;
@@ -396,7 +412,13 @@ export class Scheduler {
           }
           run = this.store.run(run.id) as StoredRun;
         }
-        if (run.runner && await this.isOwnCli(run)) {
+        const who = run.runner ? await this.cliIdentity(run) : 'gone';
+        if (who === 'unknown') {
+          this.unconfirmed(run, report);
+          return;
+        }
+        this.unsure.delete(run.id);
+        if (run.runner && who === 'own') {
           const over = this.overLimits(run);
           if (over) {
             this.stopSurvivor(run.runner);
@@ -515,23 +537,55 @@ export class Scheduler {
     try { kill(p.pgid !== null && p.pgid > 1 ? -p.pgid : p.pid, 'SIGKILL'); } catch { /* already gone */ }
   }
 
-  /** Whether the process recorded as a run's CLI is that CLI: its pid runs, with the start time recorded for it, it
-   *  started after this machine last started, and its command line holds the run's launch marker as whole arguments.
-   *  Anything less (a pid reused by another program, a group with that number) is not the run's CLI. */
-  private async isOwnCli(run: StoredRun): Promise<boolean> {
+  /** Whether the process recorded as a run's CLI is that CLI (CliIdentity).
+   *  - Own: its pid is listed in the process table with the run's launch marker as whole arguments, its start time
+   *    reads as the one recorded, and it started after this machine last started.
+   *  - Gone: the table does not list the pid, or what was read of it does not match (another command line, another
+   *    start time, or a start before the last boot): a pid reused by another program, or a group with that number.
+   *  - Unknown: the table or the start time could not be read, or no start time or marker was recorded to match.
+   *  Unknown is never taken for gone: a CLI that may be alive and spending is not started a second time. */
+  private async cliIdentity(run: StoredRun): Promise<CliIdentity> {
     const p = run.runner;
+    if (!p) return 'gone';
+    let rows: GroupProcRow[];
+    try { rows = await (this.o.processTable ?? probeProcessGroups)(); } catch { return 'unknown'; }
+    const row = rows.find((r) => r.pid === p.pid);
+    if (!row) return 'gone';
     const marker = run.runnerMarker;
-    if (!p || !p.started || !marker) return false;
+    if (marker && !` ${row.commandLine} `.includes(` ${marker}`)) return 'gone';
+    if (!p.started) return 'unknown';
     const now = (this.o.startTime ?? defaultStartTime)(p.pid, START_READ_MS);
-    if (now === null || now !== p.started) return false;
+    if (now === null) return 'unknown';
+    if (now !== p.started) return 'gone';
     // A start time read by ps (fileLock.ts defaultStartTime) is the wall-clock time in UTC; another form gives no date.
     const began = p.started.startsWith('ps:') ? Date.parse(`${p.started.slice(3)} UTC`) : Number.NaN;
     const boot = (this.o.bootTime ?? (() => Date.now() - uptime() * 1000))();
-    if (!Number.isNaN(began) && boot !== null && boot > began) return false;
-    let rows: GroupProcRow[];
-    try { rows = await (this.o.processTable ?? probeProcessGroups)(); } catch { return false; }
-    const row = rows.find((r) => r.pid === p.pid);
-    return !!row && ` ${row.commandLine} `.includes(` ${marker}`);
+    if (!Number.isNaN(began) && boot !== null && boot > began) return 'gone';
+    return marker ? 'own' : 'unknown';
+  }
+
+  /** Since when each run left running has had a CLI that could not be told (cliIdentity 'unknown'), by run id. */
+  private readonly unsure = new Map<string, number>();
+
+  /** A run whose CLI can be neither proven its own nor proven gone waits as it is: nothing is signalled and nothing is
+   *  started, and it is looked at again on the next tick. Once that has lasted UNCONFIRMED_TELL_MS it is reported,
+   *  and god is told, once per attempt. */
+  private unconfirmed(run: StoredRun, report: TickReport): void {
+    const now = this.now();
+    const since = this.unsure.get(run.id) ?? now;
+    this.unsure.set(run.id, since);
+    const pid = run.runner ? run.runner.pid : null;
+    report.skipped.push({ taskId: run.taskId, reason: `task ${run.taskId}: whether run ${run.id}'s CLI (pid ${pid}) is still running cannot be confirmed (the process table or its start time could not be read, or no start time was recorded); it is not started again, nothing is signalled, and it is checked again on the next tick` });
+    if (now - since < UNCONFIRMED_TELL_MS) return;
+    report.unconfirmed.push({ taskId: run.taskId, runId: run.id, since });
+    const id = `${new Date(run.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-unconfirmed-${run.id}-a${run.attempt}`;
+    try {
+      if (!mailWritten(join(this.o.hiveRoot, 'agents', run.snapshot.agentId, 'outbox'), id)) {
+        writeOutboxMessage(this.o.hiveRoot, run.snapshot.agentId, { id, to: 'god', act: 'inform', created_at: new Date(now).toISOString(),
+          subject: `Scheduled run ${run.id} of ${run.taskId}: whether its CLI is still running cannot be confirmed`,
+          body: `Task ${run.taskId}, run ${run.id} (slot ${run.slot}), attempt ${run.attempt}: since ${new Date(since).toISOString()} its CLI (pid ${pid}) could be neither confirmed as still running nor as gone. The run is not started again and nothing is signalled until that can be told. If no CLI of it is running, removing the run's row frees the task.` });
+      }
+    } catch { /* the board still shows it */ }
   }
 
   /** What a run's output files say: a complete result, a result past the output bound (with what can be read of it),
@@ -626,13 +680,19 @@ export class Scheduler {
     try {
       this.guarded(lease, 'UPDATE scheduler_runs SET runner_pid = ?, runner_pgid = ?, runner_host = ? WHERE id = ?', proc.pid, proc.pgid, hostname(), run.id);
     } catch (e) { failed('the pid', e); return; }
-    setImmediate(() => {
+    // A read that gives nothing is tried again: a run whose start time is missing cannot be judged by it later, and
+    // waits whenever its pid is listed.
+    const read = (tries: number): void => {
       const started = (this.o.startTime ?? defaultStartTime)(proc.pid, START_READ_MS);
-      if (started === null) return;
+      if (started === null) {
+        if (tries > 1) setTimeout(() => read(tries - 1), START_RETRY_MS).unref?.();
+        return;
+      }
       try {
         this.guarded(lease, 'UPDATE scheduler_runs SET runner_started = ? WHERE id = ? AND runner_pid = ?', started, run.id, proc.pid);
       } catch (e) { failed('the start time', e); }
-    });
+    };
+    setImmediate(() => read(START_READ_TRIES));
   }
 
   /** Claims the due slot, freezing the task's definition as it is stored now; null when there is none to claim. */
