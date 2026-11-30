@@ -167,7 +167,7 @@ type RunFileResult =
   | { kind: 'none' }
   | { kind: 'unreadable'; why: string }
   | { kind: 'complete'; j: ReturnType<typeof judgeHeadlessOutput>; stdout: string; stderr: string; finishedAt: number | null }
-  | { kind: 'over'; complete: boolean; j: ReturnType<typeof judgeHeadlessOutput>; stdout: string; stderr: string; bound: number };
+  | { kind: 'over'; complete: boolean; j: ReturnType<typeof judgeHeadlessOutput>; stdout: string; stderr: string; why: string };
 
 /** A run a quit stopped. */
 export interface StoppedRun { taskId: string; runId: string; slot: string; agentId: string; ranMs: number }
@@ -598,14 +598,17 @@ export class Scheduler {
     const out = readBounded(files.stdout, bound);
     if (out.error) return { kind: 'unreadable', why: out.error };
     if (out.missing) return { kind: 'none' };
+    // The bound covers stderr as it covers stdout, as while the run is watched; a stderr that is not there is fine.
     const err = readBounded(files.stderr, bound);
     if (out.over) {
       // The result line is the last one; a CLI past the bound may still have printed it, with what it spent.
       const tail = readTail(files.stdout, Math.min(bound, 64 * 1024)) ?? '';
       const j = judgeHeadlessOutput({ stdout: tail, exitCode: null, signal: null, exitKnown: false });
-      return { kind: 'over', complete: j.complete, j, stdout: tail, stderr: err.text, bound };
+      return { kind: 'over', complete: j.complete, j, stdout: tail, stderr: err.text, why: `the CLI's stdout passed the output bound of ${bound} bytes while the app was closed` };
     }
     const j = judgeHeadlessOutput({ stdout: out.text, exitCode: null, signal: null, exitKnown: false });
+    const errWhy = err.error ? `the CLI's stderr could not be read (${err.error})` : err.over ? `the CLI's stderr passed the output bound of ${bound} bytes while the app was closed` : null;
+    if (errWhy) return { kind: 'over', complete: j.complete, j, stdout: out.text, stderr: err.text, why: errWhy };
     if (!j.complete) return { kind: 'none' };
     return { kind: 'complete', j, stdout: out.text, stderr: err.text, finishedAt: out.mtimeMs };
   }
@@ -617,7 +620,7 @@ export class Scheduler {
       return 'failed';
     }
     if (read.kind === 'over' && !read.complete) {
-      this.loseRun(run, lease, `its output passed the output bound of ${read.bound} bytes while the app was closed, and no result could be read from it, so what it spent is unknown; it is not started again`, { terminal: true, keepFiles: false });
+      this.loseRun(run, lease, `${read.why}, and no result could be read from its stdout, so what it spent is unknown; its output files are kept, and it is not started again`, { terminal: true, keepFiles: true });
       return 'failed';
     }
     const s = run.snapshot;
@@ -625,7 +628,7 @@ export class Scheduler {
     let error = read.j.error;
     let ok = read.j.ok;
     if (read.kind === 'over') {
-      error = `the CLI's stdout passed the output bound of ${read.bound} bytes while the app was closed`;
+      error = read.why;
       ok = false;
     } else {
       // The limit keeps its meaning when nobody watched: the result file's last write is when the CLI printed its
@@ -647,7 +650,8 @@ export class Scheduler {
       : { done: false, reason: `the run did not succeed: ${cli.error ?? 'the CLI reported an error'}` };
     const outcome: RunnerOutcome = { run: cli, done: check.done, doneReason: check.reason };
     this.guarded(lease, "UPDATE scheduler_runs SET state = 'ran', outcome = ? WHERE id = ?", JSON.stringify(outcome), run.id);
-    this.removeRunFiles(run);
+    // Output past the bound, or that could not be read, is kept to show why the run failed.
+    if (read.kind !== 'over') this.removeRunFiles(run);
     return this.finish(this.store.run(run.id) as StoredRun, lease, problem);
   }
 

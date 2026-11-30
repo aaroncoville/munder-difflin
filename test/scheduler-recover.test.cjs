@@ -258,6 +258,7 @@ test('Given a result file past the output bound, when it is recovered, then the 
   assert.match(run.failure, /output bound/);
   assert.equal(run.lostAttempts, 1, 'spend unknown, counted');
   assert.equal(none.calls.length, 0);
+  assert.ok(fs.existsSync(none.files.stdout), 'the evidence is kept');
 });
 
 test('Given a complete result the scheduler cannot read, when the run is recovered, then its files are kept, the run fails as unreadable with its spend unknown and counted, and no second attempt starts', LIMIT, async (t) => {
@@ -371,3 +372,36 @@ test('Given a live CLI with its pid and marker recorded but its start time not (
 // The output bound covers stderr as it covers stdout, in recovery exactly as while the app watches: either file past
 // the bound, or a stderr that cannot be read for a reason other than not being there, fails the run (its cost recorded
 // when the stdout result gives it, no done mail, no retry) and keeps the files to show why.
+test('Given a complete success result on stdout but stderr past the output bound, when it is recovered, then the run fails for the bound with its cost recorded, no done mail, and the files kept', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: `${JSON.stringify(SUCCESS)}\n` }, { started: 'x', marker: 'm ' }, { maxOutputBytes: 1000 });
+  fs.writeFileSync(x.files.stderr, 'e'.repeat(3000));
+  await x.s.tick();
+  const [run] = x.store.runs();
+  assert.equal(run.state, 'failed');
+  assert.match(run.failure, /stderr passed the output bound/);
+  assert.equal(ledgerRows(x.f).filter((r) => r.run_id === 'r-left').length, 1, 'cost from the stdout result');
+  assert.equal(mail(x.f).filter((m) => m.act === 'done').length, 0);
+  assert.equal(x.calls.length, 0);
+  assert.ok(fs.existsSync(x.files.stderr) && fs.existsSync(x.files.stdout), 'the evidence is kept');
+});
+
+test('Given a complete success result on stdout but a stderr that cannot be read, when it is recovered, then the run fails saying so with its cost recorded, no done mail, and the files kept', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: `${JSON.stringify(SUCCESS)}\n` }, { started: 'x', marker: 'm ' });
+  fs.chmodSync(x.files.stderr, 0o000);
+  t.after(() => { try { fs.chmodSync(x.files.stderr, 0o600); } catch { /* gone */ } });
+  await x.s.tick();
+  const [run] = x.store.runs();
+  assert.equal(run.state, 'failed');
+  assert.match(run.failure, /stderr could not be read/);
+  assert.equal(ledgerRows(x.f).filter((r) => r.run_id === 'r-left').length, 1);
+  assert.equal(mail(x.f).filter((m) => m.act === 'done').length, 0);
+  assert.equal(x.calls.length, 0);
+  assert.ok(fs.existsSync(x.files.stdout), 'the evidence is kept');
+});
+
+test('Given a stdout result past the output bound, when it is recovered, then its files are kept', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: `${'x'.repeat(3000)}\n${JSON.stringify(SUCCESS)}\n` }, { started: 'x', marker: 'm ' }, { maxOutputBytes: 1000 });
+  await x.s.tick();
+  assert.match(x.store.runs()[0].failure, /output bound/);
+  assert.ok(fs.existsSync(x.files.stdout));
+});
