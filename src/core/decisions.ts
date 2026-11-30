@@ -13,15 +13,20 @@
  * dismissed meanwhile (on the board, say) keeps that answer, and the Slack reply is told so. Nothing here
  * commits, and nothing here talks to Slack except through the client it is given.
  *
- * The thread an ask was posted in is recorded on its entry (`slack: { channel, ts }`). That is how a later
- * pass finds it again, and how the app's own Slack listener knows to leave replies in it alone. Anything that
- * can write the ledger can write that field, so a recorded thread is read only when it is in the configured
- * channel, no other entry names it, and its first message was posted by this bot for this card.
+ * The thread an ask was posted in is recorded on its entry (`slack: { channel, ts }`) and in the service's own
+ * record outside the hive (decisionsState.ts). Anything that can write the ledger can write the entry's field, so
+ * a thread is read, and the app's own Slack listener leaves it alone, only when the record says this service
+ * posted it for that entry; its replies are read only when its first message is this bot's post for that card.
+ *
+ * Switching the service on over a ledger of old open asks posts none of them: the record's creation time is a
+ * cut-off, and an older ask is posted only when its card sets `postToSlack: true`. However many asks are due, one
+ * pass posts at most POSTS_PER_PASS of them.
  */
 import { readFileSync } from 'node:fs';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { updateTaskLedgerFile, type TaskLedgerFileOptions } from './taskLedgerFile';
+import { openDecisionsState, readDecisionsState, writeDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
 
 /** Where an ask was posted. */
 export interface DecisionThread {
@@ -37,6 +42,8 @@ export interface OpenAsk {
   q: string;
   askedAt?: string;
   slack?: DecisionThread;
+  /** The card asks for its questions to be posted whenever they were asked (`postToSlack: true` on the card). */
+  optedIn?: true;
 }
 
 /** One message of a Slack thread, as conversations.replies returns it. */
@@ -67,6 +74,11 @@ export interface DecisionsOptions {
   /** The only Slack user whose replies are taken as answers. */
   userId: string;
   slack: DecisionsSlack;
+  /** The service's own record (decisionsState.ts), outside the hive. Created on the first pass, which makes that
+   *  moment the cut-off: older asks are posted only when their card opts in. */
+  statePath: string;
+  /** The most asks posted in one pass; the rest wait for the next. Default POSTS_PER_PASS. */
+  postsPerPass?: number;
   /** Called once for each answer written, after the write. */
   onAnswered?: (ask: OpenAsk, answer: string) => void;
   now?: () => Date;
@@ -78,9 +90,16 @@ export interface DecisionsOptions {
 export interface DecisionsPassReport {
   open: number;
   posted: number;
+  /** Open asks due to be posted that the per-pass cap left for a later pass. */
+  carried: number;
+  /** Open asks never posted: asked before the service was switched on, on a card that does not opt in. */
+  older: number;
   answered: number;
   errors: string[];
 }
+
+/** No ledger, however many asks it holds, makes one pass post more than this. */
+export const POSTS_PER_PASS = 5;
 
 type Card = Record<string, unknown>;
 type Entry = Record<string, unknown>;
@@ -110,6 +129,7 @@ export function openAsks(tasks: unknown): OpenAsk[] {
         q: entry.q as string,
         ...(typeof entry.askedAt === 'string' ? { askedAt: entry.askedAt } : {}),
         ...(threadOf(entry) ? { slack: threadOf(entry) } : {}),
+        ...(card.postToSlack === true ? { optedIn: true as const } : {}),
       });
     });
   }
@@ -130,40 +150,38 @@ export function decisionThreadKeys(tasks: unknown): Set<string> {
   return keys;
 }
 
-/** How many entries, answered or not, name each thread (`channel:ts`). */
-function threadCounts(tasks: unknown): Map<string, number> {
-  const counts = new Map<string, number>();
-  if (!Array.isArray(tasks)) return counts;
-  for (const card of tasks) {
-    if (!isObject(card) || !Array.isArray(card.humanQA)) continue;
-    for (const entry of card.humanQA) {
-      const t = isObject(entry) ? threadOf(entry) : undefined;
-      if (t) counts.set(`${t.channel}:${t.ts}`, (counts.get(`${t.channel}:${t.ts}`) ?? 0) + 1);
-    }
-  }
-  return counts;
+/** True when the record says `thread` was posted for the entry `who` names: same card, place, question and time. */
+function postedFor(state: DecisionsState, thread: DecisionThread, who: { cardId: string; index: number; q: string; askedAt?: string }): boolean {
+  const r = state.threads[`${thread.channel}:${thread.ts}`];
+  return !!r && r.channel === thread.channel && r.ts === thread.ts && r.cardId === who.cardId && r.index === who.index && r.q === who.q && r.askedAt === who.askedAt;
 }
 
-/**
- * The part of the rule for trusting a recorded thread that the ledger alone can answer: the thread is in
- * `channel`, and exactly one entry names it. The other part, that its first message is this bot's post for that
- * card, needs Slack, and only DecisionsService checks it.
- */
-function soleThreadIn(counts: Map<string, number>, thread: DecisionThread, channel: string): boolean {
-  return thread.channel === channel && counts.get(`${thread.channel}:${thread.ts}`) === 1;
+/** What a pass does with the open asks, given the record. */
+export interface PostPlan {
+  /** Not posted yet, due, and within the cap: posted this pass, in this order. */
+  post: OpenAsk[];
+  /** Due, but over the cap: left for a later pass. */
+  carried: OpenAsk[];
+  /** Asked before `since` (or with no time) on a card that does not opt in: never posted. */
+  older: OpenAsk[];
+  /** Posted already (the record says so) but the entry does not name the thread yet: the thread is written, not reposted. */
+  unrecorded: Array<{ ask: OpenAsk; thread: DecisionThread }>;
 }
 
-/** The id of the card whose entry names `thread`, or null. */
-function cardNaming(tasks: unknown, thread: DecisionThread): string | null {
-  if (!Array.isArray(tasks)) return null;
-  for (const card of tasks) {
-    if (!isObject(card) || !Array.isArray(card.humanQA)) continue;
-    for (const entry of card.humanQA) {
-      const t = isObject(entry) ? threadOf(entry) : undefined;
-      if (t && t.channel === thread.channel && t.ts === thread.ts) return typeof card.id === 'string' ? card.id : null;
-    }
+export function planPosts(asks: OpenAsk[], state: DecisionsState, cap: number = POSTS_PER_PASS): PostPlan {
+  // A smaller cap is allowed; a larger one is not.
+  cap = Math.min(POSTS_PER_PASS, Math.max(1, Math.floor(cap) || 1));
+  const plan: PostPlan = { post: [], carried: [], older: [], unrecorded: [] };
+  const since = Date.parse(state.since);
+  for (const ask of asks) {
+    if (ask.slack) continue;
+    const posted = Object.values(state.threads).find((r) => postedFor(state, r, ask));
+    if (posted) { plan.unrecorded.push({ ask, thread: { channel: posted.channel, ts: posted.ts } }); continue; }
+    const asked = ask.askedAt === undefined ? NaN : Date.parse(ask.askedAt);
+    if (!ask.optedIn && !(asked >= since)) { plan.older.push(ask); continue; }
+    (plan.post.length < cap ? plan.post : plan.carried).push(ask);
   }
-  return null;
+  return plan;
 }
 
 /** True when an entry of the ledger at `ledgerPath` names `threadTs` in `channel`. That anything could have
@@ -263,10 +281,37 @@ export function decisionsBanner(asks: OpenAsk[]): string {
 }
 
 /** Finds the entry `ask` names in `cards`: same card, same place in its list, same question and time. */
-function locate(cards: unknown[], ask: OpenAsk): { cardIndex: number; card: Card; list: unknown[]; entry: Entry } | null {
-  const cardIndex = cards.findIndex((c) => isObject(c) && c.id === ask.cardId);
-  if (cardIndex < 0) return null;
-  const card = cards[cardIndex] as Card;
+/**
+ * The one card in `cards` with id `id`: its place and the card, or null when there is none, or 'duplicate' when
+ * more than one card has that id. An entry is named by its card's id, so with two such cards no entry can be
+ * named for certain, and nothing is read from or written to either.
+ */
+function soleCard(cards: unknown[], id: string): { cardIndex: number; card: Card } | null | 'duplicate' {
+  let found: { cardIndex: number; card: Card } | null = null;
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i];
+    if (!isObject(c) || c.id !== id) continue;
+    if (found) return 'duplicate';
+    found = { cardIndex: i, card: c };
+  }
+  return found;
+}
+
+/** Card ids that more than one card in `tasks` carries. */
+function duplicateCardIds(tasks: unknown[]): Set<string> {
+  const seen = new Set<string>();
+  const twice = new Set<string>();
+  for (const c of tasks) {
+    if (!isObject(c) || typeof c.id !== 'string') continue;
+    if (seen.has(c.id)) twice.add(c.id); else seen.add(c.id);
+  }
+  return twice;
+}
+
+function locate(cards: unknown[], ask: OpenAsk): { cardIndex: number; card: Card; list: unknown[]; entry: Entry } | null | 'duplicate' {
+  const sole = soleCard(cards, ask.cardId);
+  if (sole === null || sole === 'duplicate') return sole;
+  const { cardIndex, card } = sole;
   if (!Array.isArray(card.humanQA)) return null;
   const entry = card.humanQA[ask.index];
   if (!isObject(entry) || entry.q !== ask.q || entry.askedAt !== ask.askedAt) return null;
@@ -281,23 +326,25 @@ function withEntry(cards: unknown[], at: { cardIndex: number; card: Card; list: 
   return next;
 }
 
-export type RecordOutcome = 'recorded' | 'already-answered' | 'gone' | 'other-thread';
+export type RecordOutcome = 'recorded' | 'already-answered' | 'gone' | 'other-thread' | 'duplicate-card';
 
 /**
- * Writes `answer`, taken from `thread`, into the ask's entry. Under the lock the entry must still be there,
- * still name that thread, and be the only entry that does; and it must not be answered or dismissed already.
+ * Writes `answer`, taken from `thread`, into the ask's entry. Under the lock the entry must still be there and
+ * still name that thread, and must not be answered or dismissed already. Whether the thread is the entry's is
+ * the record's to say (the caller checks it); another entry naming the same thread changes nothing here.
  */
 export function recordAnswer(ledgerPath: string, ask: OpenAsk, thread: DecisionThread, answer: string, now: Date, options: TaskLedgerFileOptions = {}): { outcome: RecordOutcome; existing?: string } {
   let result: { outcome: RecordOutcome; existing?: string } = { outcome: 'gone' };
   updateTaskLedgerFile(ledgerPath, (cards) => {
     const at = locate(cards, ask);
+    if (at === 'duplicate') { result = { outcome: 'duplicate-card' }; return null; }
     if (!at) { result = { outcome: 'gone' }; return null; }
     if (nonEmpty(at.entry.a) || at.entry.dismissedAt) {
       result = { outcome: 'already-answered', ...(nonEmpty(at.entry.a) ? { existing: at.entry.a as string } : {}) };
       return null;
     }
     const named = threadOf(at.entry);
-    if (!named || named.channel !== thread.channel || named.ts !== thread.ts || !soleThreadIn(threadCounts(cards), named, thread.channel)) {
+    if (!named || named.channel !== thread.channel || named.ts !== thread.ts) {
       result = { outcome: 'other-thread' };
       return null;
     }
@@ -312,7 +359,7 @@ export function recordThread(ledgerPath: string, ask: OpenAsk, thread: DecisionT
   let wrote = false;
   updateTaskLedgerFile(ledgerPath, (cards) => {
     const at = locate(cards, ask);
-    if (!at || threadOf(at.entry)) return null;
+    if (!at || at === 'duplicate' || threadOf(at.entry)) return null;
     wrote = true;
     return withEntry(cards, at, ask.index, { ...at.entry, slack: thread });
   }, options);
@@ -346,16 +393,39 @@ export function settleAsk(cards: unknown[], cardId: string, ref: AskRef, fields:
 
 const askKey = (a: OpenAsk): string => `${a.cardId}#${a.index}#${a.askedAt ?? ''}`;
 
+function readTasks(ledgerPath: string): unknown[] {
+  const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as unknown;
+  return isObject(ledger) && Array.isArray(ledger.tasks) ? ledger.tasks : [];
+}
+
+/** What the first (or next) pass would do, read without posting, writing or calling Slack. */
+export interface DecisionsPreview {
+  /** The cut-off: the record's, or now when there is no record yet (the service has never run). */
+  since: string;
+  firstRun: boolean;
+  open: number;
+  wouldPost: string[];
+  carried: number;
+  older: number;
+  alreadyPosted: number;
+}
+
+export function previewDecisions(ledgerPath: string, statePath: string, now: Date, cap: number = POSTS_PER_PASS): DecisionsPreview {
+  const found = readDecisionsState(statePath);
+  const state: DecisionsState = found ?? { version: 1, since: now.toISOString(), threads: {}, handled: [] };
+  const asks = openAsks(readTasks(ledgerPath));
+  const plan = planPosts(asks, state, cap);
+  return {
+    since: state.since, firstRun: !found, open: asks.length, wouldPost: plan.post.map((a) => a.cardId),
+    carried: plan.carried.length, older: plan.older.length, alreadyPosted: asks.filter((a) => a.slack).length + plan.unrecorded.length,
+  };
+}
+
 export class DecisionsService {
-  /** Asks posted whose thread is not yet written to the ledger, so a failed write is retried, not reposted. */
-  private readonly posted = new Map<string, DecisionThread>();
-  /** Replies already answered without being taken (a refused number, an edit), so each is answered once. */
-  private readonly handled = new Set<string>();
-  /** Recorded threads already reported as not trusted, so each is reported once. */
+  /** Recorded threads already reported as not this service's, so each is reported once a run. */
   private readonly distrusted = new Set<string>();
   private botId: string | null = null;
-  /** Threads that passed the whole rule this run (`channel:ts` to the card), so the app's listener can leave them alone. */
-  private readonly verified = new Map<string, string>();
+  private state: DecisionsState | null = null;
 
   constructor(private readonly opts: DecisionsOptions) {}
 
@@ -363,47 +433,70 @@ export class DecisionsService {
     try { this.opts.log?.({ kind: 'decisions', ...event }); } catch { /* logging never stops a pass */ }
   }
 
-  /** One pass: post every ask not yet posted, then take the first valid reply in each posted ask's thread. Never throws. */
+  private save(): void {
+    if (this.state) writeDecisionsState(this.opts.statePath, this.state);
+  }
+
+  /**
+   * One pass: take the first valid reply in each posted ask's thread, then post at most `postsPerPass` asks that
+   * are due. Never throws.
+   */
   async pass(): Promise<DecisionsPassReport> {
-    const report: DecisionsPassReport = { open: 0, posted: 0, answered: 0, errors: [] };
+    const report: DecisionsPassReport = { open: 0, posted: 0, carried: 0, older: 0, answered: 0, errors: [] };
     const now = this.opts.now ?? (() => new Date());
     let asks: OpenAsk[];
-    let counts: Map<string, number>;
+    let duplicates: Set<string>;
     try {
-      const ledger = JSON.parse(readFileSync(this.opts.ledgerPath, 'utf8')) as unknown;
-      const tasks = isObject(ledger) ? ledger.tasks : [];
+      const tasks = readTasks(this.opts.ledgerPath);
       asks = openAsks(tasks);
-      counts = threadCounts(tasks);
+      duplicates = duplicateCardIds(tasks);
     } catch (e) {
       report.errors.push(`ledger unreadable: ${(e as Error).message}`);
       return report;
     }
     report.open = asks.length;
+    try {
+      this.state ??= openDecisionsState(this.opts.statePath, now());
+    } catch (e) {
+      report.errors.push((e as Error).message);
+      this.log({ event: 'pass-errors', errors: report.errors });
+      return report;
+    }
+    const state = this.state;
     if (!this.botId) {
       const me = await this.opts.slack.whoami();
       if (!me.ok) { report.errors.push(`auth.test: ${me.error}`); return report; }
       this.botId = me.botId;
     }
+    // An ask on a card whose id another card shares cannot be named for certain: it is neither posted nor read.
+    for (const ask of asks) if (duplicates.has(ask.cardId)) this.distrust(ask, 'duplicate card id', report);
+    asks = asks.filter((a) => !duplicates.has(a.cardId));
+    const plan = planPosts(asks, state, this.opts.postsPerPass ?? POSTS_PER_PASS);
+    report.carried = plan.carried.length;
+    report.older = plan.older.length;
     for (const ask of asks) {
+      if (!ask.slack) continue;
       try {
-        if (ask.slack) {
-          const key = `${ask.slack.channel}:${ask.slack.ts}`;
-          if (!soleThreadIn(counts, ask.slack, this.opts.channel)) { this.distrust(ask, 'the thread is in another channel, or more than one entry names it', report); continue; }
-          if (await this.takeReply(ask as OpenAsk & { slack: DecisionThread }, now(), report)) report.answered++;
-          continue;
-        }
-        let thread = this.posted.get(askKey(ask));
-        if (!thread) {
-          const r = await this.opts.slack.post(this.opts.channel, decisionMessage(ask, this.opts.userId));
-          if (!r.ok) { report.errors.push(`post ${ask.cardId}: ${r.error}`); continue; }
-          thread = { channel: this.opts.channel, ts: r.ts };
-          this.posted.set(askKey(ask), thread);
-          report.posted++;
-          this.log({ event: 'posted', card: ask.cardId, ts: r.ts });
-        }
-        recordThread(this.opts.ledgerPath, ask, thread, this.opts.ledger);
-        this.posted.delete(askKey(ask));
-        // Its replies are read from the next pass on, once the ledger says the thread is this entry's alone.
+        if (!postedFor(state, ask.slack, ask)) { this.distrust(ask, 'this service did not post that thread for this ask', report); continue; }
+        if (await this.takeReply(ask as OpenAsk & { slack: DecisionThread }, now(), report)) report.answered++;
+      } catch (e) {
+        report.errors.push(`${ask.cardId}: ${(e as Error).message}`);
+      }
+    }
+    for (const { ask, thread } of plan.unrecorded) {
+      try { recordThread(this.opts.ledgerPath, ask, thread, this.opts.ledger); } catch (e) { report.errors.push(`${ask.cardId}: ${(e as Error).message}`); }
+    }
+    for (const ask of plan.post) {
+      try {
+        const r = await this.opts.slack.post(this.opts.channel, decisionMessage(ask, this.opts.userId));
+        if (!r.ok) { report.errors.push(`post ${ask.cardId}: ${r.error}`); continue; }
+        const posted: PostedThread = { cardId: ask.cardId, index: ask.index, q: ask.q, ...(ask.askedAt !== undefined ? { askedAt: ask.askedAt } : {}), channel: this.opts.channel, ts: r.ts };
+        state.threads[`${posted.channel}:${posted.ts}`] = posted;
+        this.save();
+        report.posted++;
+        this.log({ event: 'posted', card: ask.cardId, ts: r.ts });
+        // Its replies are read from the next pass on.
+        recordThread(this.opts.ledgerPath, ask, { channel: posted.channel, ts: posted.ts }, this.opts.ledger);
       } catch (e) {
         report.errors.push(`${ask.cardId}: ${(e as Error).message}`);
       }
@@ -413,18 +506,21 @@ export class DecisionsService {
   }
 
   /**
-   * True for a thread whose replies are this service's to read: one it has found to pass the whole rule (this
-   * bot's post for the card, in the configured channel), which the ledger still names on that card alone. Any
-   * other thread named in the ledger, checked or not, is not.
+   * True for a thread whose replies are this service's to read: the record says it posted the thread for an entry,
+   * and that entry, answered or not, still names it. That holds across restarts and channel changes. Any other
+   * thread named in the ledger is not.
    */
   skipsThread(channel: string, threadTs: string): boolean {
-    const thread = { channel, ts: threadTs };
-    const cardId = this.verified.get(`${channel}:${threadTs}`);
-    if (!cardId) return false;
     try {
-      const ledger = JSON.parse(readFileSync(this.opts.ledgerPath, 'utf8')) as unknown;
-      const tasks = isObject(ledger) ? ledger.tasks : [];
-      return soleThreadIn(threadCounts(tasks), thread, this.opts.channel) && cardNaming(tasks, thread) === cardId;
+      const state = this.state ?? readDecisionsState(this.opts.statePath);
+      const r = state?.threads[`${channel}:${threadTs}`];
+      if (!state || !r) return false;
+      const sole = soleCard(readTasks(this.opts.ledgerPath), r.cardId);
+      const card = sole && sole !== 'duplicate' ? sole.card : undefined;
+      const entry = card && Array.isArray(card.humanQA) ? card.humanQA[r.index] : undefined;
+      if (!isObject(entry) || entry.q !== r.q || entry.askedAt !== r.askedAt) return false;
+      const named = threadOf(entry);
+      return !!named && named.channel === channel && named.ts === threadTs;
     } catch {
       return false;
     }
@@ -432,7 +528,6 @@ export class DecisionsService {
 
   private distrust(ask: OpenAsk, why: string, report: DecisionsPassReport): void {
     const key = `${askKey(ask)}@${ask.slack?.channel}:${ask.slack?.ts}`;
-    if (ask.slack) this.verified.delete(`${ask.slack.channel}:${ask.slack.ts}`);
     if (this.distrusted.has(key)) return;
     this.distrusted.add(key);
     report.errors.push(`${ask.cardId}: recorded thread not used: ${why}`);
@@ -440,7 +535,8 @@ export class DecisionsService {
   }
 
   private async note(channel: string, ts: string, reply: string, text: string): Promise<void> {
-    this.handled.add(reply);
+    this.state?.handled.push(reply);
+    this.save();
     await this.opts.slack.reply(channel, ts, text);
   }
 
@@ -453,10 +549,10 @@ export class DecisionsService {
       this.distrust(ask, 'its first message was not posted by this bot for this card', report);
       return false;
     }
-    this.verified.set(`${channel}:${ts}`, ask.cardId);
+    const handled = new Set(this.state?.handled ?? []);
     const menu = askMenu(ask.q);
     const theirs = r.messages
-      .filter((m) => m.ts !== ts && m.user === this.opts.userId && !m.bot_id && (!m.subtype || m.subtype === 'thread_broadcast') && !this.handled.has(m.ts))
+      .filter((m) => m.ts !== ts && m.user === this.opts.userId && !m.bot_id && (!m.subtype || m.subtype === 'thread_broadcast') && !handled.has(m.ts))
       .sort((a, b) => Number(a.ts) - Number(b.ts));
     for (const m of theirs) {
       if (m.edited !== undefined) {
@@ -478,7 +574,8 @@ export class DecisionsService {
           ? `This was already answered, so your reply was not recorded. The answer is: ${slackEscape(existing)}`
           : 'This question was dismissed, so your reply was not recorded.');
       }
-      if (outcome === 'other-thread') this.distrust(ask, 'the entry no longer names this thread alone', report);
+      if (outcome === 'other-thread') this.distrust(ask, 'the entry no longer names this thread', report);
+      if (outcome === 'duplicate-card') this.distrust(ask, 'duplicate card id', report);
       return false;
     }
     return false;
