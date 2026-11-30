@@ -10,11 +10,11 @@
  * belongs to (auth.test, which posts nothing). The token is never printed.
  */
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { appDataDir } from './appDataDir';
 import { readFileSync } from 'node:fs';
 import { POSTS_PER_PASS, previewDecisions, slackWebApi, type DecisionsSlack } from './decisions';
-import { updateDecisionsState } from './decisionsState';
+import { decisionsStatePath, hiveIdentity, updateDecisionsState } from './decisionsState';
 import { readKeychainToken } from './decisionsToken';
 
 export const DECISIONS_CLI_USAGE = `usage: hive [--hive <dir>] decisions preview [--state <file>] [--check-token]
@@ -28,8 +28,9 @@ the card ids of the asks it would post (at most ${POSTS_PER_PASS} a pass).
 
 options:
   --hive <dir>     the hive folder (default: $HIVE_ROOT)
-  --state <file>   the service's record (default: decisions-state.json in the
-                   app's data folder)
+  --state <file>   the service's record (default: this hive's record,
+                   decisions-state-<id>.json in the app's data folder). A
+                   record that belongs to another hive is never used
   --check-token    also read the bot token from the keychain and print the bot
                    it belongs to (Slack auth.test; posts nothing)
 
@@ -50,7 +51,8 @@ export interface DecisionsCliDeps {
   now?: () => Date;
   readToken?: () => Promise<string | null>;
   makeSlack?: (token: string) => Pick<DecisionsSlack, 'whoami'>;
-  defaultStatePath?: () => string;
+  /** The app's data folder, where each hive's record lives. Default: appDataDir. */
+  dataDir?: () => string;
 }
 
 /** True when the command line is a `decisions` command (after an optional `--hive <dir>`). */
@@ -78,11 +80,13 @@ export async function runDecisionsCli(argv: string[], env: Record<string, string
   }
   const command = positional[1];
   const isPost = command === 'post' || command === 'unpost';
-  if (positional[0] !== 'decisions' || !(command === 'preview' ? positional.length === 2 : isPost && positional.length === 3)) return usage('');
+  const shapeOk = command === 'preview' ? positional.length === 2 : isPost && positional.length === 3;
+  if (positional[0] !== 'decisions' || !shapeOk) return usage('');
   if (!hive) return usage('no hive folder: pass --hive <dir> or set HIVE_ROOT');
-  if (isPost && checkToken) return usage(`--check-token does not apply to ${command}`);
-  const statePath = state ?? (deps.defaultStatePath ?? (() => join(appDataDir(process.platform, env, homedir()), 'decisions-state.json')))();
-  if (isPost) return optIn(command === 'post', positional[2], join(hive, 'tasks.json'), statePath, io, (deps.now ?? (() => new Date()))());
+  if (command !== 'preview' && checkToken) return usage(`--check-token does not apply to ${command}`);
+  const statePath = state ?? decisionsStatePath((deps.dataDir ?? (() => appDataDir(process.platform, env, homedir())))(), hive);
+  const now = (deps.now ?? (() => new Date()))();
+  if (isPost) return optIn(command === 'post', positional[2], join(hive, 'tasks.json'), statePath, io, now);
 
   let status = 0;
   try {
@@ -126,7 +130,7 @@ function optIn(on: boolean, cardId: string, ledgerPath: string, statePath: strin
       return 1;
     }
     let missing = false;
-    const written = updateDecisionsState(statePath, (found) => {
+    const written = updateDecisionsState(statePath, hiveIdentity(dirname(ledgerPath)), (found) => {
       if (!found) { missing = true; return null; }
       const rest = (found.optIn ?? []).filter((c) => c !== cardId);
       return { ...found, optIn: on ? [...rest, cardId] : rest };
@@ -145,3 +149,4 @@ function optIn(on: boolean, cardId: string, ledgerPath: string, statePath: strin
     return 1;
   }
 }
+

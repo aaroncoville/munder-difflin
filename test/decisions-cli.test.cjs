@@ -11,6 +11,7 @@ const path = require('node:path');
 const loadTs = require('./load-ts.cjs');
 
 const C = loadTs('src/core/decisionsCli.ts');
+const S = loadTs('src/core/decisionsState.ts');
 
 function hive(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-cli-'));
@@ -33,7 +34,7 @@ async function run(argv, deps = {}) {
 
 test('with a record, it prints the cut-off, what the next pass posts, and what waits; it writes nothing', async (t) => {
   const { dir, state } = hive(t);
-  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  fs.writeFileSync(state, JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
   const before = fs.readFileSync(path.join(dir, 'tasks.json'), 'utf8');
   const r = await run(['--hive', dir, 'decisions', 'preview', '--state', state]);
   assert.equal(r.code, 0);
@@ -99,7 +100,7 @@ test('asks on a shared card id are left out and counted, and a lost record is sa
   const tasks = JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).tasks;
   tasks.push({ ...tasks[2], title: 'Twin' });
   fs.writeFileSync(ledgerFile, JSON.stringify({ tasks }));
-  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  fs.writeFileSync(state, JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
   const r = await run(['--hive', dir, 'decisions', 'preview', '--state', state]);
   assert.match(r.out, /on a card id another card shares, never posted: 2\n/);
   assert.match(r.out, /would post 5 \(at most 5 a pass\): new1, new2, new3, new4, new5\n/);
@@ -114,7 +115,7 @@ test('post opts a card in, in the record only, and says what the next pass would
   const { dir, state } = hive(t);
   const ledgerFile = path.join(dir, 'tasks.json');
   const before = fs.readFileSync(ledgerFile, 'utf8');
-  const rec = { version: 1, since: '2026-11-30T06:00:00.000Z', threads: { 'C:1.1': { cardId: 'posted', index: 0, q: 'P?', channel: 'C', ts: '1.1' } }, handled: ['9.9'] };
+  const rec = { version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T06:00:00.000Z', threads: { 'C:1.1': { cardId: 'posted', index: 0, q: 'P?', channel: 'C', ts: '1.1' } }, handled: ['9.9'] };
   fs.writeFileSync(state, JSON.stringify(rec));
   const on = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
   assert.deepEqual([on.code, on.out], [0, 'old opted in; the next pass would post 1 of its asks\n']);
@@ -132,7 +133,7 @@ test('post refuses a card id that is on no card or on two, and works only once t
   const ledgerFile = path.join(dir, 'tasks.json');
   const none = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
   assert.deepEqual([none.code, /has no record/.test(none.err), fs.existsSync(state)], [1, true, false]);
-  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T06:00:00.000Z', threads: {}, handled: [] }));
+  fs.writeFileSync(state, JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T06:00:00.000Z', threads: {}, handled: [] }));
   assert.match((await run(['--hive', dir, 'decisions', 'post', 'nope', '--state', state])).err, /no card has the id nope; nothing was changed/);
   const tasks = JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).tasks;
   fs.writeFileSync(ledgerFile, JSON.stringify({ tasks: [...tasks, { ...tasks[0], title: 'Twin' }] }));
@@ -145,7 +146,25 @@ test('post refuses a card id that is on no card or on two, and works only once t
 
 test('after a lost record, post says older asks stay unposted', async (t) => {
   const { dir, state } = hive(t);
-  fs.writeFileSync(state, JSON.stringify({ version: 1, since: '2026-11-30T06:00:00.000Z', lostAt: '2026-11-30T06:00:00.000Z', threads: {}, handled: [] }));
+  fs.writeFileSync(state, JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T06:00:00.000Z', lostAt: '2026-11-30T06:00:00.000Z', threads: {}, handled: [] }));
   const r = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
   assert.equal(r.out, 'old opted in; the next pass would post 0 of its asks (none asked before 2026-11-30T06:00:00.000Z: the record was lost once, so older asks are never posted)\n');
 });
+
+test('the CLI uses only this hive\'s record: another hive\'s, copied in, counts as none', async (t) => {
+  const { dir, state } = hive(t);
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-other-'));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.writeFileSync(state, JSON.stringify({ version: 1, hive: S.hiveIdentity(other), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  const r = await run(['--hive', dir, 'decisions', 'preview', '--state', state]);
+  assert.doesNotMatch(r.out, /from /, 'the copied cut-off is not shown as this hive\'s');
+  const post = await run(['--hive', dir, 'decisions', 'post', 'old', '--state', state]);
+  assert.deepEqual([post.code, /has no record/.test(post.err)], [1, true]);
+  // The default record is this hive's file in the data folder.
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-data-'));
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }));
+  fs.writeFileSync(S.decisionsStatePath(data, dir), JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  const ok = await run(['--hive', dir, 'decisions', 'post', 'old'], { dataDir: () => data });
+  assert.equal(ok.code, 0);
+});
+

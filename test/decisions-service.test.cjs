@@ -12,6 +12,8 @@ const { spawn } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 
 const D = loadTs('src/core/decisions.ts');
+const S = loadTs('src/core/decisionsState.ts');
+const HIVE = (file) => S.hiveIdentity(path.dirname(file));
 
 const AARON = 'U0OPERATOR';
 const CH = 'C0DECIDE';
@@ -23,7 +25,7 @@ function ledger(t, tasks) {
   const file = path.join(dir, 'tasks.json');
   fs.writeFileSync(file, JSON.stringify({ tasks }, null, 2));
   // The service's record, switched on long ago, so the cut-off posts every ask these tests make.
-  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, threads: {}, handled: [] }));
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: OLD, threads: {}, handled: [] }));
   return file;
 }
 const OLD = '2000-01-01T00:00:00.000Z';
@@ -298,7 +300,7 @@ test('the Slack Web API client sends the bot token and the thread, and a call th
 async function recorded(t, slack, root, { extraCards = [], inRecord = true } = {}) {
   const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: 'x', slack }] }), ...extraCards]);
   if (inRecord) {
-    fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, handled: [],
+    fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: OLD, handled: [],
       threads: { [`${slack.channel}:${slack.ts}`]: { cardId: 'c1', index: 0, q: Q, askedAt: 'x', ...slack } } }));
   }
   const ws = fakeSlack();
@@ -519,7 +521,7 @@ test('switched on for the first time, the service posts only asks asked from the
 
 test('a card opted in in the record has its older asks posted; a seat writing the card cannot opt it in', async (t) => {
   const file = ledger(t, [{ id: 'old', title: 'Old', humanQA: [{ q: 'Old?', askedAt: '2026-11-01T00:00:00.000Z' }] }]);
-  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [] }));
   const slack = fakeSlack();
   const svc = service(file, slack);
   // What a seat can do: write tasks.json.
@@ -619,7 +621,7 @@ test('a per-pass cap above five is held at five; a smaller one is kept', async (
   const file = ledger(t, asks);
   const slack = fakeSlack();
   assert.equal((await service(file, slack, { postsPerPass: 6 }).pass()).posted, 5);
-  const state = { version: 1, since: OLD, threads: {}, handled: [] };
+  const state = { version: 1, hive: HIVE(file), since: OLD, threads: {}, handled: [] };
   const open = D.openAsks(asks);
   assert.equal(D.planPosts(open, state, 50).post.length, 5);
   assert.equal(D.planPosts(open, state, 2).post.length, 2);
@@ -638,7 +640,7 @@ test('the hive is marked as posted to before the first post', async (t) => {
 
 test('with the record lost between a post and its ledger write, an opted-in ask is not posted again; newer asks still are', async (t) => {
   const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: '2026-11-01T00:00:00.000Z' }] })]);
-  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, hive: HIVE(file), since: '2026-11-30T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
   const slack = fakeSlack();
   // The post is recorded, then the ledger write fails: the entry names no thread.
   await service(file, slack, { ledger: { link: () => { throw Object.assign(new Error('refused'), { code: 'EPERM' }); } } }).pass();
@@ -696,4 +698,81 @@ test('an opt-in written while a pass is posting is kept when the service records
   assert.equal((await service(file, slack).pass()).posted, 1);
   assert.deepEqual(record(file).optIn, ['other']);
   assert.equal(Object.keys(record(file).threads).length, 1);
+});
+
+// ---- one record per hive ----
+
+/** A hive folder holding twelve open asks, all asked long before now, and nothing else. */
+function oldHive(t, root) {
+  fs.mkdirSync(root, { recursive: true });
+  const asks = Array.from({ length: 12 }, (_, i) => ({ id: `o${i}`, title: `O${i}`, humanQA: [{ q: `Old ${i}?`, askedAt: '2026-11-01T00:00:00.000Z' }] }));
+  fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: asks }));
+  return path.join(root, 'tasks.json');
+}
+
+function tmp(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), name));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('two hives sharing a data folder each get their own record: a second hive posts none of its old asks', async (t) => {
+  const data = tmp(t, 'md-decisions-data-');
+  const base = tmp(t, 'md-decisions-hives-');
+  const a = ledger(t, [card()]);
+  const recA = S.decisionsStatePath(data, path.dirname(a));
+  // Hive A has run for a long time: its cut-off is old.
+  fs.writeFileSync(recA, JSON.stringify({ version: 1, hive: HIVE(a), since: OLD, threads: {}, handled: [] }));
+  assert.equal((await service(a, fakeSlack(), { statePath: recA }).pass()).posted, 1);
+  const b = oldHive(t, path.join(base, 'b'));
+  const recB = S.decisionsStatePath(data, path.dirname(b));
+  assert.notEqual(recB, recA);
+  const slack = fakeSlack();
+  const r = await service(b, slack, { statePath: recB }).pass();
+  assert.deepEqual([r.posted, r.older, slack.posts.length], [0, 12, 0]);
+  assert.equal(JSON.parse(fs.readFileSync(recB, 'utf8')).since, '2026-11-30T12:00:00.000Z');
+});
+
+test('a record copied from another hive is never used: the hive starts as on a first run', async (t) => {
+  const a = ledger(t, [card()]);
+  const b = oldHive(t, path.join(tmp(t, 'md-decisions-hives-'), 'b'));
+  const recB = path.join(path.dirname(b), 'record.json');
+  fs.writeFileSync(recB, JSON.stringify({ version: 1, hive: HIVE(a), since: OLD, threads: { [`${CH}:50.1`]: { cardId: 'o0', index: 0, q: 'Old 0?', askedAt: '2026-11-01T00:00:00.000Z', channel: CH, ts: '50.1' } }, handled: [], optIn: ['o1'] }));
+  const svc = service(b, fakeSlack(), { statePath: recB });
+  assert.equal(svc.skipsThread(CH, '50.1'), false, 'the copied thread map is not believed');
+  const r = await svc.pass();
+  assert.deepEqual([r.posted, r.older], [0, 12], 'neither the copied cut-off nor the copied opt-in is used');
+  const now = JSON.parse(fs.readFileSync(recB, 'utf8'));
+  assert.deepEqual([now.hive.path, now.since, now.optIn], [HIVE(b).path, '2026-11-30T12:00:00.000Z', undefined]);
+});
+
+test('a hive folder moved away and replaced by a new one at the same path does not inherit the old record', async (t) => {
+  const base = tmp(t, 'md-decisions-hives-');
+  const data = tmp(t, 'md-decisions-data-');
+  const root = path.join(base, 'hive');
+  const first = oldHive(t, root);
+  const rec = S.decisionsStatePath(data, root);
+  fs.writeFileSync(rec, JSON.stringify({ version: 1, hive: HIVE(first), since: OLD, threads: {}, handled: [] }));
+  fs.renameSync(root, path.join(base, 'hive-old'));
+  const fresh = oldHive(t, root);
+  assert.equal(S.decisionsStatePath(data, root), rec, 'same path, same file name');
+  const slack = fakeSlack();
+  const r = await service(fresh, slack, { statePath: rec }).pass();
+  assert.deepEqual([r.posted, slack.posts.length], [0, 0]);
+  assert.equal(JSON.parse(fs.readFileSync(rec, 'utf8')).hive.ino, HIVE(fresh).ino);
+});
+
+test('a hive folder moved to a new path, its record copied after it, is a new hive there', async (t) => {
+  const base = tmp(t, 'md-decisions-hives-');
+  const data = tmp(t, 'md-decisions-data-');
+  const first = oldHive(t, path.join(base, 'here'));
+  const was = HIVE(first);
+  const recHere = S.decisionsStatePath(data, path.join(base, 'here'));
+  fs.writeFileSync(recHere, JSON.stringify({ version: 1, hive: was, since: OLD, threads: {}, handled: [] }));
+  fs.renameSync(path.join(base, 'here'), path.join(base, 'there'));
+  const moved = path.join(base, 'there', 'tasks.json');
+  assert.equal(HIVE(moved).ino, was.ino, 'a rename keeps the folder');
+  const rec = S.decisionsStatePath(data, path.join(base, 'there'));
+  fs.copyFileSync(recHere, rec);
+  assert.equal((await service(moved, fakeSlack(), { statePath: rec }).pass()).posted, 0);
 });

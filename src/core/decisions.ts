@@ -28,7 +28,7 @@ import { dirname, join } from 'node:path';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { updateTaskLedgerFile, type TaskLedgerFileOptions } from './taskLedgerFile';
-import { freshDecisionsState, openDecisionsState, readDecisionsState, updateDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
+import { freshDecisionsState, hiveIdentity, openDecisionsState, readDecisionsState, updateDecisionsState, type DecisionsState, type PostedThread } from './decisionsState';
 
 /** Where an ask was posted. */
 export interface DecisionThread {
@@ -433,10 +433,11 @@ export interface DecisionsPreview {
 }
 
 export function previewDecisions(ledgerPath: string, statePath: string, now: Date, cap: number = POSTS_PER_PASS): DecisionsPreview {
-  const found = readDecisionsState(statePath);
+  const hive = hiveIdentity(dirname(ledgerPath));
+  const found = readDecisionsState(statePath, hive);
   const tasks = readTasks(ledgerPath);
   const lostRecord = !found && postedBefore(ledgerPath, tasks);
-  const state: DecisionsState = found ?? freshDecisionsState(now, lostRecord);
+  const state: DecisionsState = found ?? freshDecisionsState(hive, now, lostRecord);
   const all = openAsks(tasks);
   const duplicates = duplicateCardIds(tasks);
   const asks = all.filter((a) => !duplicates.has(a.cardId));
@@ -462,8 +463,9 @@ export class DecisionsService {
 
   /** Applies `apply` to the record on disk, under its lock, so another writer's fields (opt-ins) are kept. */
   private change(apply: (state: DecisionsState) => void): void {
-    this.state = updateDecisionsState(this.opts.statePath, (found) => {
-      const base = found ?? this.state;
+    this.state = updateDecisionsState(this.opts.statePath, hiveIdentity(dirname(this.opts.ledgerPath)), (found) => {
+      // The record vanished mid-run: write this run's back, unless it belongs to another hive folder by now.
+      const base = found ?? (this.state && JSON.stringify(this.state.hive) === JSON.stringify(hiveIdentity(dirname(this.opts.ledgerPath))) ? this.state : null);
       if (!base) return null;
       apply(base);
       return base;
@@ -492,7 +494,7 @@ export class DecisionsService {
     try {
       // Read afresh each pass: `hive decisions post` changes the opt-ins while the service runs.
       {
-        const opened = openDecisionsState(this.opts.statePath, now(), postedBefore(this.opts.ledgerPath, tasks));
+        const opened = openDecisionsState(this.opts.statePath, hiveIdentity(dirname(this.opts.ledgerPath)), now(), postedBefore(this.opts.ledgerPath, tasks));
         this.state = opened.state;
         if (opened.lost) {
           report.errors.push(`the decisions record was missing although this hive was posted to before; asks asked before ${opened.state.since}, opted in or not, will not be posted`);
@@ -569,7 +571,7 @@ export class DecisionsService {
    */
   skipsThread(channel: string, threadTs: string): boolean {
     try {
-      const state = this.state ?? readDecisionsState(this.opts.statePath);
+      const state = this.state ?? readDecisionsState(this.opts.statePath, hiveIdentity(dirname(this.opts.ledgerPath)));
       const r = state?.threads[`${channel}:${threadTs}`];
       if (!state || !r) return false;
       const sole = soleCard(readTasks(this.opts.ledgerPath), r.cardId);

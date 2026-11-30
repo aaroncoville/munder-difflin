@@ -10,6 +10,7 @@ const path = require('node:path');
 const loadTs = require('./load-ts.cjs');
 
 const H = loadTs('src/main/decisionsHost.ts');
+const S = loadTs('src/core/decisionsState.ts');
 
 function hiveLedger(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-decisions-host-'));
@@ -17,7 +18,7 @@ function hiveLedger(t) {
   const file = path.join(dir, 'tasks.json');
   fs.writeFileSync(file, JSON.stringify({ tasks: [{ id: 'c1', title: 'T', humanQA: [{ q: 'Ship it?', askedAt: 'x' }] }] }));
   // The service's record, with the card opted in, so its undated ask is posted.
-  fs.writeFileSync(path.join(dir, 'decisions-state.json'), JSON.stringify({ version: 1, since: '2000-01-01T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
+  fs.writeFileSync(S.decisionsStatePath(dir, dir), JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2000-01-01T00:00:00.000Z', threads: {}, handled: [], optIn: ['c1'] }));
   return file;
 }
 
@@ -26,7 +27,7 @@ function host(t, settings, token = 'xoxb-fake', ledgerPath = hiveLedger(t)) {
   const h = new H.DecisionsHost({
     settings: () => settings,
     ledgerPath: () => ledgerPath,
-    statePath: () => path.join(path.dirname(ledgerPath), 'decisions-state.json'),
+    dataDir: () => path.dirname(ledgerPath),
     readToken: async () => { calls.token++; return token; },
     makeSlack: () => {
       calls.slack++;
