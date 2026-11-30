@@ -22,7 +22,8 @@
  * cut-off, and an older ask is posted only when its card sets `postToSlack: true`. However many asks are due, one
  * pass posts at most POSTS_PER_PASS of them.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { updateTaskLedgerFile, type TaskLedgerFileOptions } from './taskLedgerFile';
@@ -178,7 +179,8 @@ export function planPosts(asks: OpenAsk[], state: DecisionsState, cap: number = 
     const posted = Object.values(state.threads).find((r) => postedFor(state, r, ask));
     if (posted) { plan.unrecorded.push({ ask, thread: { channel: posted.channel, ts: posted.ts } }); continue; }
     const asked = ask.askedAt === undefined ? NaN : Date.parse(ask.askedAt);
-    if (!ask.optedIn && !(asked >= since)) { plan.older.push(ask); continue; }
+    // After a lost record, an opt-in no longer lets an older ask through: it may have been posted already.
+    if (!(ask.optedIn && !state.lostAt) && !(asked >= since)) { plan.older.push(ask); continue; }
     (plan.post.length < cap ? plan.post : plan.carried).push(ask);
   }
   return plan;
@@ -400,6 +402,21 @@ function readTasks(ledgerPath: string): unknown[] {
   return isObject(ledger) && Array.isArray(ledger.tasks) ? ledger.tasks : [];
 }
 
+/**
+ * The file in the hive that says the decisions service has run there: `decisions-activated.json` beside the
+ * ledger. It is written before the first post and outlives the service's own record, which lives in the app's
+ * data folder and can be lost (another build, a new data folder, a deleted file). Without it, a record lost
+ * between a post and the ledger write naming its thread would look like a first switch-on.
+ */
+export function activationMarkerPath(ledgerPath: string): string {
+  return join(dirname(ledgerPath), 'decisions-activated.json');
+}
+
+/** True when this hive shows the service has posted here before: the marker exists, or an entry names a thread. */
+function postedBefore(ledgerPath: string, tasks: unknown[]): boolean {
+  return existsSync(activationMarkerPath(ledgerPath)) || decisionThreadKeys(tasks).size > 0;
+}
+
 /** What the first (or next) pass would do, read without posting, writing or calling Slack. */
 export interface DecisionsPreview {
   /** The cut-off: the record's, or now when there is no record yet (the service has never run). */
@@ -448,8 +465,9 @@ export class DecisionsService {
     const now = this.opts.now ?? (() => new Date());
     let asks: OpenAsk[];
     let duplicates: Set<string>;
+    let tasks: unknown[];
     try {
-      const tasks = readTasks(this.opts.ledgerPath);
+      tasks = readTasks(this.opts.ledgerPath);
       asks = openAsks(tasks);
       duplicates = duplicateCardIds(tasks);
     } catch (e) {
@@ -458,7 +476,14 @@ export class DecisionsService {
     }
     report.open = asks.length;
     try {
-      this.state ??= openDecisionsState(this.opts.statePath, now());
+      if (!this.state) {
+        const opened = openDecisionsState(this.opts.statePath, now(), postedBefore(this.opts.ledgerPath, tasks));
+        this.state = opened.state;
+        if (opened.lost) {
+          report.errors.push(`the decisions record was missing although this hive was posted to before; asks asked before ${opened.state.since}, opted in or not, will not be posted`);
+          this.log({ event: 'record-lost', since: opened.state.since });
+        }
+      }
     } catch (e) {
       report.errors.push((e as Error).message);
       this.log({ event: 'pass-errors', errors: report.errors });
@@ -487,6 +512,17 @@ export class DecisionsService {
     }
     for (const { ask, thread } of plan.unrecorded) {
       try { recordThread(this.opts.ledgerPath, ask, thread, this.opts.ledger); } catch (e) { report.errors.push(`${ask.cardId}: ${(e as Error).message}`); }
+    }
+    // The hive must say the service has run here before anything is posted; until it does, nothing is.
+    if (plan.post.length && !existsSync(activationMarkerPath(this.opts.ledgerPath))) {
+      try {
+        writeFileSync(activationMarkerPath(this.opts.ledgerPath), `${JSON.stringify({ since: state.since })}\n`, { flag: 'wx' });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
+          report.errors.push(`nothing posted: the activation marker could not be written: ${(e as Error).message}`);
+          plan.post.length = 0;
+        }
+      }
     }
     for (const ask of plan.post) {
       try {

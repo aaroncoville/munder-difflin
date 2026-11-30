@@ -8,6 +8,9 @@
  *   is a decision thread and whose. It survives a restart and a change of channel.
  * - `handled`: replies already answered without being taken (a refused number, an edit), so each is answered
  *   once, across restarts too.
+ * - `lostAt`: set when the record was found missing although the service had posted in this hive before. The
+ *   threads it posted are not known any more, so from then on no ask older than `since` is posted, opted in or
+ *   not, and none of them can be posted twice.
  *
  * Written to a temporary file and renamed into place, readable by the user only.
  */
@@ -29,6 +32,7 @@ export interface DecisionsState {
   since: string;
   threads: Record<string, PostedThread>;
   handled: string[];
+  lostAt?: string;
 }
 
 /** The most refused-reply ids kept; the oldest go first. */
@@ -45,6 +49,7 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 
 function valid(v: unknown): v is DecisionsState {
   if (!isObject(v) || v.version !== 1 || typeof v.since !== 'string' || Number.isNaN(Date.parse(v.since))) return false;
+  if (v.lostAt !== undefined && (typeof v.lostAt !== 'string' || Number.isNaN(Date.parse(v.lostAt)))) return false;
   if (!isObject(v.threads) || !Array.isArray(v.handled) || !v.handled.every((h) => typeof h === 'string')) return false;
   return Object.values(v.threads).every((t) => isObject(t) && typeof t.cardId === 'string' && Number.isInteger(t.index)
     && typeof t.q === 'string' && (t.askedAt === undefined || typeof t.askedAt === 'string') && typeof t.channel === 'string' && typeof t.ts === 'string');
@@ -70,11 +75,19 @@ export function writeDecisionsState(path: string, state: DecisionsState): void {
   renameSync(tmp, path);
 }
 
-/** The record at `path`; when there is none, a new one whose `since` is `now`, written there. */
-export function openDecisionsState(path: string, now: Date): DecisionsState {
+/** A new record whose cut-off is `now`; marked lost when the service is known to have posted here before. */
+export function freshDecisionsState(now: Date, postedBefore: boolean): DecisionsState {
+  return { version: 1, since: now.toISOString(), threads: {}, handled: [], ...(postedBefore ? { lostAt: now.toISOString() } : {}) };
+}
+
+/**
+ * The record at `path`. When there is none, a new one whose `since` is `now` is written there; if
+ * `postedBefore` (the service is known to have run in this hive), it is marked lost and `lost` is true.
+ */
+export function openDecisionsState(path: string, now: Date, postedBefore = false): { state: DecisionsState; lost: boolean } {
   const found = readDecisionsState(path);
-  if (found) return found;
-  const fresh: DecisionsState = { version: 1, since: now.toISOString(), threads: {}, handled: [] };
+  if (found) return { state: found, lost: false };
+  const fresh = freshDecisionsState(now, postedBefore);
   writeDecisionsState(path, fresh);
-  return fresh;
+  return { state: fresh, lost: postedBefore };
 }

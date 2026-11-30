@@ -605,3 +605,53 @@ test('a per-pass cap above five is held at five; a smaller one is kept', async (
   assert.equal(D.planPosts(open, state, 50).post.length, 5);
   assert.equal(D.planPosts(open, state, 2).post.length, 2);
 });
+
+// ---- a lost record never lets an ask be posted twice ----
+
+const marker = (file) => path.join(path.dirname(file), 'decisions-activated.json');
+
+test('the hive is marked as posted to before the first post', async (t) => {
+  const file = ledger(t, [card()]);
+  assert.equal(fs.existsSync(marker(file)), false);
+  await service(file, fakeSlack()).pass();
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker(file), 'utf8')), { since: OLD });
+});
+
+test('with the record lost between a post and its ledger write, an opted-in ask is not posted again; newer asks still are', async (t) => {
+  const file = ledger(t, [card({ postToSlack: true, humanQA: [{ q: Q, askedAt: '2026-11-01T00:00:00.000Z' }] })]);
+  const slack = fakeSlack();
+  // The post is recorded, then the ledger write fails: the entry names no thread.
+  await service(file, slack, { ledger: { link: () => { throw Object.assign(new Error('refused'), { code: 'EPERM' }); } } }).pass();
+  assert.equal(slack.posts.length, 1);
+  assert.equal(read(file)[0].humanQA[0].slack, undefined);
+  fs.rmSync(stateOf(file));
+  const svc = service(file, slack);
+  const r = await svc.pass();
+  assert.equal(slack.posts.length, 1, 'not posted again');
+  assert.equal(r.errors.filter((e) => /record was missing/.test(e)).length, 1);
+  assert.deepEqual([record(file).since, record(file).lostAt], ['2026-11-30T12:00:00.000Z', '2026-11-30T12:00:00.000Z']);
+  assert.deepEqual((await svc.pass()).errors, [], 'reported once');
+  const tasks = read(file);
+  tasks.push({ id: 'c9', title: 'New', humanQA: [{ q: 'New?', askedAt: '2026-11-30T12:00:00.000Z' }] });
+  fs.writeFileSync(file, JSON.stringify({ tasks }));
+  assert.equal((await svc.pass()).posted, 1, 'an ask asked from the new cut-off on is posted');
+});
+
+test('an entry naming a thread also shows the service ran here, without the marker', async (t) => {
+  const file = ledger(t, [card({ postToSlack: true }), { id: 'c2', humanQA: [{ q: 'z', a: 'done', slack: { channel: CH, ts: '9.9' } }] }]);
+  fs.rmSync(stateOf(file));
+  const slack = fakeSlack();
+  const r = await service(file, slack).pass();
+  assert.deepEqual([r.posted, slack.posts.length], [0, 0]);
+  assert.equal(typeof record(file).lostAt, 'string');
+});
+
+test('when the marker cannot be written, nothing is posted', { skip: process.getuid?.() === 0 ? 'root ignores the folder mode' : false }, async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  fs.chmodSync(path.dirname(file), 0o555);
+  let r;
+  try { r = await service(file, slack).pass(); } finally { fs.chmodSync(path.dirname(file), 0o755); }
+  assert.equal(slack.posts.length, 0);
+  assert.match(r.errors.join('\n'), /activation marker could not be written/);
+});
