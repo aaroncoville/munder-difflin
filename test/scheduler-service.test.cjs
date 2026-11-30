@@ -231,3 +231,54 @@ test('Given runs whose spend could not be known, when the scheduler ticks, then 
   t.after(() => service.stop(0));
   assert.deepEqual(reports.at(-1), [{ taskId: 'daily-scan', runId: 'r-l', reason: 'attempt 1: lost' }]);
 });
+
+// A task paused by attempts whose spend could not be known stays paused (that spend can never be recorded) until the
+// operator re-saves its definition file, which only they can write: a change of its content or of its time resets the
+// count and lifts the pause, whether the app is running or closed when it is saved.
+function lostTwice(s) {
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, attempt, failure, cost_state, lost_attempts, lost_reason) VALUES ('r-l', 'daily-scan', '2026-11-20T07:19', ?, 'failed', ?, 1, 2, 'x', 'none', 2, 'attempt 2: lost')`)
+    .run(at(0, 7, 19), JSON.stringify(taskDef(s.f)));
+  store.close();
+}
+
+test('Given a task paused by two lost attempts, when its definition file is re-saved while the app runs, then the count is reset, the pause lifts, and its next slot runs', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const file = path.join(s.o.tasksDir, 'scan.json');
+  fs.writeFileSync(file, JSON.stringify(taskDef(s.f)));
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.putTask(taskDef(s.f), at(0, 6));
+  store.close();
+  lostTwice(s);
+  const clock = { now: at(1, 7, 20) };
+  const paused = [];
+  const service = V.startSchedulerService({ ...s.o, now: () => clock.now, onPaused: (p) => paused.push(p) });
+  await service.ready;
+  t.after(() => service.stop(0));
+  assert.equal(calls(s.f).length, 0, 'paused');
+  assert.deepEqual(paused.at(-1).map((p) => [p.taskId, p.lost]), [['daily-scan', 2]]);
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(file, later, later);
+  await s.timers[0].fn();
+  assert.equal(calls(s.f).length, 1, 'the pause lifted and the slot ran');
+  assert.deepEqual(paused.at(-1), []);
+});
+
+test('Given a task paused by two lost attempts, when its definition file is re-saved while the app is closed, then the next start resets the count; a start without a re-save does not', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const file = path.join(s.o.tasksDir, 'scan.json');
+  fs.writeFileSync(file, JSON.stringify(taskDef(s.f)));
+  const first = V.startSchedulerService({ ...s.o, now: () => at(0, 6) });
+  await first.ready;
+  await first.stop(0);
+  lostTwice(s);
+  const still = V.startSchedulerService({ ...s.o, now: () => at(1, 7, 20) });
+  await still.ready;
+  await still.stop(0);
+  assert.equal(calls(s.f).length, 0, 'still paused without a re-save');
+  fs.writeFileSync(file, JSON.stringify(taskDef(s.f, { prompt: 'Write today\'s scan, again.' })));
+  const resumed = V.startSchedulerService({ ...s.o, now: () => at(1, 7, 21) });
+  await resumed.ready;
+  await resumed.stop(0);
+  assert.equal(calls(s.f).length, 1, 'resumed by the re-saved definition');
+});

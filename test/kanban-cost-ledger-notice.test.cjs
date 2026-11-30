@@ -138,3 +138,9 @@ test('a scheduled run whose spend could not be known is shown on the notice line
   assert.match(shown(b.view), /Scheduled run r-1 of daily-scan spent what could not be recorded/);
   assert.ok(shown(b.view).includes('its result could not be read'));
 });
+
+test('a scheduled task paused by runs whose spend is unknown says how to resume it', async () => {
+  const b = board();
+  await b.answer({ failing: null, seq: 1, scheduledPaused: [{ taskId: 'daily-scan', runs: ['r-1'], lost: 2 }] });
+  assert.match(shown(b.view), /Scheduled task daily-scan is paused: 2 runs ended with unknown spend; re-save its definition to resume/);
+});

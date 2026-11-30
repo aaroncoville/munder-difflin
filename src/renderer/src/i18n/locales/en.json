@@ -1190,6 +1190,7 @@
     "closeNotice": "close this message",
     "costRowsNotSaved": "Cost rows are not being written to cost-ledger.jsonl, so spend is not recorded until this clears:",
     "scheduledTaskPaused": "Scheduled task {{id}} is paused: {{count}} of its runs have spent with their cost rows unwritten. It goes on by itself once they are written.",
+    "scheduledTaskPausedLost": "Scheduled task {{id}} is paused: {{count}} runs ended with unknown spend; re-save its definition to resume.",
     "schedulerNotStarted": "Scheduled runs are switched on but did not start, so no scheduled task runs until this is fixed and the app is started again:",
     "scheduledRunLost": "Scheduled run {{run}} of {{id}} spent what could not be recorded (no cost row):",
     "moveNotSaved": "\"{{title}}\" was not moved: {{error}}",

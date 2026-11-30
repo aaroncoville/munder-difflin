@@ -25,7 +25,7 @@ export interface ScheduledRunsDeps {
     root: () => string | null;
     appendLog: (event: Record<string, unknown>) => void;
     scheduledRunSeat: () => HeadlessRunnerSeat;
-    setScheduledPaused: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+    setScheduledPaused: (paused: Array<{ taskId: string; runs: string[]; lost?: number }>) => void;
     setScheduledLost: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
     setSchedulerNotStarted: (why: string | null) => void;
   };

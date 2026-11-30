@@ -1190,6 +1190,7 @@
     "closeNotice": "关闭此消息",
     "costRowsNotSaved": "成本记录未写入 cost-ledger.jsonl，在此问题解决前不会记录花费：",
     "scheduledTaskPaused": "计划任务 {{id}} 已暂停：其 {{count}} 次运行已产生花费，但成本记录未写入。写入后会自动继续。",
+    "scheduledTaskPausedLost": "计划任务 {{id}} 已暂停：{{count}} 次运行以未知花费结束；重新保存其定义即可恢复。",
     "schedulerNotStarted": "计划运行已开启但未能启动，在修复此问题并重新启动应用之前，不会运行任何计划任务：",
     "scheduledRunLost": "任务 {{id}} 的计划运行 {{run}} 产生了无法记录的花费（没有成本记录）：",
     "moveNotSaved": "未能移动\"{{title}}\"：{{error}}",

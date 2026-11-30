@@ -214,7 +214,7 @@ export interface TickReport {
    *  fires after a later one, so the task runs nothing until that slot's time comes; this says so on every tick. */
   ahead: Array<{ taskId: string; slot: string; slotAt: number; reason: string }>;
   /** Tasks paused because MAX_UNRECORDED_RUNS of their runs have spent with their cost rows unwritten: the runs. */
-  paused: Array<{ taskId: string; runs: string[]; reason: string }>;
+  paused: Array<{ taskId: string; runs: string[]; reason: string; lost: number }>;
 }
 
 /** The lease was taken over while this holder was still working. */
@@ -776,8 +776,10 @@ export class Scheduler {
     const unrecorded = unrecordedRuns(this.store, def.id);
     if (unrecordedCount(this.store, def.id) < MAX_UNRECORDED_RUNS) return false;
     const runs = [...new Set([...unrecorded, ...lostRuns(this.store, def.id)].map((r) => r.id))];
-    report.paused.push({ taskId: def.id, runs, reason: `task ${def.id}: paused, because ${runs.length} of its runs (${runs.join(', ')}) have spent and their cost rows could not be written; `
-      + 'no run of it starts until they are recorded, which is tried on every tick' });
+    const lost = lostRuns(this.store, def.id).reduce((n, r) => n + r.lostAttempts, 0);
+    report.paused.push({ taskId: def.id, runs, lost, reason: lost
+      ? `task ${def.id}: paused, because ${lost} attempts of its runs (${runs.join(', ')}) ended with unknown spend, which can never be recorded: re-save the task's definition file to resume it`
+      : `task ${def.id}: paused, because ${runs.length} of its runs (${runs.join(', ')}) have spent and their cost rows could not be written; no run of it starts until they are recorded, which is tried on every tick` });
     try { this.notifyPaused(def, unrecorded.length ? unrecorded : lostRuns(this.store, def.id)); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
     return true;
   }

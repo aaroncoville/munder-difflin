@@ -15,9 +15,10 @@
  * Its handle exists before anything runs, and stop() is safe at any moment: it ends ticking, waits a bounded time for
  * runs whose CLI is about to start (recording those that do not, as stopped by quit), and closes the store. A run
  * whose CLI has started is left running: its CLI writes its result to files, and the next start records it.
- * Definitions are read once, at start; a changed definition takes effect when the scheduler is next started.
+ * Definitions are read at start, and a definition file re-saved since is taken again on the next tick; a file removed
+ * is taken out at the next start.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeOutboxMessage } from '../headlessStream';
 import type { GroupProcRow } from '../processGroups';
@@ -56,7 +57,7 @@ export interface SchedulerServiceOptions {
   runner: () => Runner;
   /** Told after every tick which tasks are paused because their runs' cost rows could not be written, for the task
    *  board. */
-  onPaused?: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+  onPaused?: (paused: Array<{ taskId: string; runs: string[]; lost: number }>) => void;
   /** Told after every tick which runs spent what could not be known (no cost row), for the task board. */
   onLost?: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
   /** The private folder the runner's CLI writes its output files to (Scheduler runFilesDir). */
@@ -82,8 +83,11 @@ export interface SchedulerService {
   stop: (graceMs?: number) => Promise<void>;
 }
 
-/** Reads the task folder into the store; returns nothing, reporting each refused file through `log`. */
-function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: number): void {
+/** Reads the task folder into the store, reporting each refused file through `log` (once per version of the file).
+ *  A stored task whose file has been re-saved (its content or its time changed) is taken again, and the count of its
+ *  attempts whose spend could not be known is reset: re-saving the file is how the operator, who alone can write the
+ *  folder, resumes a task paused by them. With `remove`, a stored task whose file is gone is removed. */
+function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: number, refused: Map<string, number>, remove: boolean): void {
   let names: string[];
   try {
     names = readdirSync(o.tasksDir).filter((n) => n.endsWith('.json')).sort();
@@ -94,15 +98,24 @@ function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: numbe
   const kept = new Set<string>();
   for (const name of names) {
     const file = join(o.tasksDir, name);
+    let mtime = 0;
     try {
+      mtime = statSync(file).mtimeMs;
       const def = importTaskDefinition(readFileSync(file, 'utf8'), { ceilingUsd: o.settings.ceilingUsd });
-      store.putTask(def, now);
       kept.add(def.id);
+      refused.delete(file);
+      const stored = store.getTask(def.id);
+      const storedMtime = stored ? store.taskFileMtime(def.id) : null;
+      if (stored && JSON.stringify(stored) === JSON.stringify(def) && storedMtime === mtime) continue;
+      // A file stored before its time was kept is not counted as re-saved.
+      if (stored && storedMtime !== null) store.resetLost(def.id);
+      store.putTask(def, now, mtime);
     } catch (e) {
-      o.log({ kind: 'scheduler-task-refused', file, reason: (e as Error).message });
+      if (refused.get(file) !== mtime) o.log({ kind: 'scheduler-task-refused', file, reason: (e as Error).message });
+      refused.set(file, mtime);
     }
   }
-  for (const t of store.tasks()) if (!kept.has(t.def.id)) store.removeTask(t.def.id);
+  if (remove) for (const t of store.tasks()) if (!kept.has(t.def.id)) store.removeTask(t.def.id);
 }
 
 /** How long stop() waits for runs whose CLI is about to start before it closes the store. It never waits for a
@@ -133,6 +146,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
   let stopped = false;
   let timer: unknown = null;
   let lastLogged = '';
+  const refused = new Map<string, number>();
   let scheduler: Scheduler | null = null;
 
   // Ticks may overlap: a run that takes longer than the timer's period must not hold back other tasks' slots. The
@@ -142,8 +156,10 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
     const s = scheduler;
     const p = (async () => {
       try {
+        // A definition re-saved since the last tick is taken now (and lifts a pause for lost spend).
+        loadTasks(o, store, now(), refused, false);
         const r = await s.tick();
-        try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs }))); } catch { /* the board is told on the next tick */ }
+        try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs, lost: p.lost }))); } catch { /* the board is told on the next tick */ }
         try { if (o.onLost && !stopped) o.onLost(lostSpendOf(store)); } catch { /* the board is told on the next tick */ }
         const row = { ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused };
         // A state that lasts (a run waiting for a limit to reset, a paused task, a clock ahead) is logged when it
@@ -160,7 +176,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
 
   const ready = (async () => {
     try {
-      loadTasks(o, store, now());
+      loadTasks(o, store, now(), refused, true);
       const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;

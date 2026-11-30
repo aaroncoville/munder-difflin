@@ -478,7 +478,7 @@ export interface CostLedgerStatus {
   failing: string | null;
   seq: number;
   /** Scheduled tasks paused because their runs' cost rows could not be written (core/scheduler); absent when none. */
-  scheduledPaused?: Array<{ taskId: string; runs: string[] }>;
+  scheduledPaused?: Array<{ taskId: string; runs: string[]; lost?: number }>;
   /** Why the scheduler, switched on, did not start; absent when it started or is off. */
   schedulerNotStarted?: string;
   /** Scheduled runs that spent what could not be known (no cost row was written for them); absent when none. */
@@ -4291,7 +4291,7 @@ export class HiveManager {
   });
 
   /** Scheduled tasks paused because their runs' cost rows could not be written, as the scheduler last reported. */
-  private scheduledPaused: Array<{ taskId: string; runs: string[] }> = [];
+  private scheduledPaused: Array<{ taskId: string; runs: string[]; lost?: number }> = [];
 
   /** Scheduled runs whose spend could not be known, as the scheduler last reported (shown on the task board). */
   private scheduledLost: Array<{ taskId: string; runId: string; reason: string }> = [];
@@ -4319,8 +4319,8 @@ export class HiveManager {
 
   /** Takes the scheduler's paused tasks (after each tick) and tells the window when they change, on the cost rows'
    *  status, so the task board shows them on the same notice line. */
-  setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[] }>): void {
-    const next = paused.map((p) => ({ taskId: p.taskId, runs: [...p.runs] }));
+  setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[]; lost?: number }>): void {
+    const next = paused.map((p) => ({ taskId: p.taskId, runs: [...p.runs], ...(p.lost ? { lost: p.lost } : {}) }));
     if (JSON.stringify(next) === JSON.stringify(this.scheduledPaused)) return;
     this.scheduledPaused = next;
     this.costLedgerSeq++;
