@@ -122,3 +122,12 @@ test('a scheduled task paused because its runs\' cost rows were not written is s
   b.push({ failing: null, seq: 2 });
   assert.doesNotMatch(shown(b.view), /Scheduled task/);
 });
+
+test('a scheduler that is switched on but did not start is shown on the notice line with its reason', async () => {
+  const b = board();
+  await b.answer({ failing: null, seq: 1, schedulerNotStarted: 'core.db could not be opened: schema version 9' });
+  assert.match(shown(b.view), /Scheduled runs are switched on but did not start/);
+  assert.ok(shown(b.view).includes('schema version 9'));
+  b.push({ failing: null, seq: 2 });
+  assert.doesNotMatch(shown(b.view), /did not start/);
+});

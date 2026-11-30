@@ -193,3 +193,16 @@ test('Given a task paused for unrecorded cost rows, when the scheduler ticks, th
   await s.timers[0].fn();
   assert.deepEqual(reports.at(-1), [['daily-scan', 2]]);
 });
+
+test('Given a core.db the store refuses, when the scheduler is started, then it does not throw: it reports why it did not start and returns nothing', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const told = [];
+  let service;
+  assert.doesNotThrow(() => {
+    service = V.startSchedulerService({ ...s.o, openStore: () => { throw Object.assign(new Error('core.db: its scheduler tables are at schema version 9, newer than version 3'), { name: 'CoreDbRefused' }); }, onNotStarted: (why) => told.push(why) });
+  });
+  assert.equal(service, null);
+  assert.match(s.logged.find((e) => e.kind === 'scheduler-not-started').reason, /schema version 9/);
+  assert.match(told[0], /schema version 9/);
+  assert.equal(s.built.length, 0);
+});

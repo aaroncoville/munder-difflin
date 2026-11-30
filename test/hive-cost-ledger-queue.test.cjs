@@ -242,3 +242,17 @@ test('scheduled tasks paused for unrecorded cost rows reach the window with the 
   assert.deepEqual(hive.costLedgerStatus(), { failing: null, seq: 2 });
   assert.deepEqual(seen.at(-1), { failing: null, seq: 2 });
 });
+
+test('a scheduler that did not start reaches the window with the cost rows\' status, once per change, and goes when cleared', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-cost-notstarted-')));
+  const seen = [];
+  const hive = new HiveManager(() => home, (channel, payload) => { if (channel === 'hive:costLedgerStatus') seen.push(payload); });
+  hive.ensureHive();
+  t.after(async () => { hive.flushCostLedger(0); await allCommitsIdle(); fs.rmSync(home, { recursive: true, force: true }); });
+  hive.setSchedulerNotStarted('core.db could not be opened: schema version 9');
+  assert.deepEqual(hive.costLedgerStatus(), { failing: null, seq: 1, schedulerNotStarted: 'core.db could not be opened: schema version 9' });
+  hive.setSchedulerNotStarted('core.db could not be opened: schema version 9');
+  assert.equal(seen.length, 1);
+  hive.setSchedulerNotStarted(null);
+  assert.deepEqual(seen.at(-1), { failing: null, seq: 2 });
+});

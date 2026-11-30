@@ -92,9 +92,9 @@ import { buildWorkerLaunch } from './workerLaunch';
 import { isFolderName, RefusedRosterId, RegistryUnreadable, shortTarget } from '../core/messageTarget';
 import { HookRuntimeUnavailable } from '../core/hookRuntime';
 import { PrivateDirRefused, registerPrivateDir } from '../core/privateDirs';
-import { headlessStreamRunner } from '../core/scheduler/headlessRunner';
-import { schedulerServiceSettings, startSchedulerService, type SchedulerService } from '../core/scheduler/service';
+import type { SchedulerService } from '../core/scheduler/service';
 import { coreDbPath, openSchedulerStore } from '../core/scheduler/store';
+import { startScheduledRuns } from './scheduledRuns';
 import { sourceCheckout } from '../core/repoInstructions';
 import { SeatSettingsRefused } from '../core/seatSettings';
 import { relocationEnv } from '../core/launchLine';
@@ -5628,7 +5628,7 @@ function bootstrapHiveServices(): void {
   control.replaceAutoDeliveryPauses(readConfig().autoDeliveryPausedAgents ?? []);
   archiveOrphanedAgents(); // #57/#58: archive stale archived:false entries with no live PTY
   hive.startRouter();
-  startScheduledRuns();
+  startScheduledRunsOnce();
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.
@@ -6092,31 +6092,18 @@ function onSystemResume(reason: string): void {
   }, 15_000);
 }
 
-/** Scheduled headless runs (core/scheduler/service.ts): off unless the scheduledRuns setting is { "enabled": true }.
- *  Off, nothing is opened or built and no run can start. Task definitions are read from a private folder of the
- *  app's, which no agent can write, so no agent can schedule a run. */
+/** Scheduled headless runs (scheduledRuns.ts): off unless the scheduledRuns setting is { "enabled": true }. */
 let scheduledRuns: SchedulerService | null = null;
-function startScheduledRuns(): void {
+function startScheduledRunsOnce(): void {
   // Started once per app: the hive's services can be started again (after a failed move), and a second service would
-  // set a second timer.
+  // set a second timer. startScheduledRuns never throws, so start-up goes on whatever happens there.
   if (scheduledRuns) return;
-  const settings = schedulerServiceSettings(readConfig().scheduledRuns);
-  if (!settings.enabled) return;
-  const userData = app.getPath('userData');
-  const tasksDir = join(userData, 'scheduled-tasks');
-  registerPrivateDir(tasksDir, 'the scheduled tasks folder');
-  const log = (event: Record<string, unknown>): void => { try { hive.appendLog(event); } catch { /* best effort */ } };
-  scheduledRuns = startSchedulerService({
-    settings, tasksDir, log,
-    hiveRoot: () => hive.root(),
-    settingsDir: join(userData, 'seat-settings'),
-    openStore: () => {
-      const root = hive.root() as string;
-      return openSchedulerStore({ path: coreDbPath({ hiveRoots: [root] }), hiveRoots: [root] });
-    },
-    runner: () => headlessStreamRunner(hive.scheduledRunSeat()),
-    // Paused tasks reach the task board on the cost rows' notice line (TasksKanban).
-    onPaused: (paused) => hive.setScheduledPaused(paused),
+  scheduledRuns = startScheduledRuns({
+    setting: readConfig().scheduledRuns,
+    userData: app.getPath('userData'),
+    registerPrivateDir,
+    hive,
+    openStore: (root) => openSchedulerStore({ path: coreDbPath({ hiveRoots: [root] }), hiveRoots: [root] }),
   });
 }
 

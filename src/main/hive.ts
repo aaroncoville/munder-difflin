@@ -478,6 +478,8 @@ export interface CostLedgerStatus {
   seq: number;
   /** Scheduled tasks paused because their runs' cost rows could not be written (core/scheduler); absent when none. */
   scheduledPaused?: Array<{ taskId: string; runs: string[] }>;
+  /** Why the scheduler, switched on, did not start; absent when it started or is off. */
+  schedulerNotStarted?: string;
 }
 
 /** How long, when the app quits, writing the queued cost rows may take in all, lock waits included. */
@@ -4274,6 +4276,17 @@ export class HiveManager {
   /** Scheduled tasks paused because their runs' cost rows could not be written, as the scheduler last reported. */
   private scheduledPaused: Array<{ taskId: string; runs: string[] }> = [];
 
+  /** Why the scheduler, switched on, did not start (shown on the task board), or null. */
+  private schedulerNotStarted: string | null = null;
+
+  /** Takes why the scheduler did not start, and tells the window, so the task board shows it. */
+  setSchedulerNotStarted(why: string | null): void {
+    if (why === this.schedulerNotStarted) return;
+    this.schedulerNotStarted = why;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
+
   /** Takes the scheduler's paused tasks (after each tick) and tells the window when they change, on the cost rows'
    *  status, so the task board shows them on the same notice line. */
   setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[] }>): void {
@@ -4293,7 +4306,11 @@ export class HiveManager {
    *  change. The window is sent this ('hive:costLedgerStatus') when a failure has lasted and when the rows are
    *  written again; it keeps the status with the highest `seq` it has seen. */
   costLedgerStatus(): CostLedgerStatus {
-    return { failing: this.costLedgerFailing, seq: this.costLedgerSeq, ...(this.scheduledPaused.length ? { scheduledPaused: this.scheduledPaused } : {}) };
+    return {
+      failing: this.costLedgerFailing, seq: this.costLedgerSeq,
+      ...(this.scheduledPaused.length ? { scheduledPaused: this.scheduledPaused } : {}),
+      ...(this.schedulerNotStarted ? { schedulerNotStarted: this.schedulerNotStarted } : {}),
+    };
   }
 
   /** For quitting: write the queued cost rows now, within `withinMs` in all (lock waits included). Rows still queued

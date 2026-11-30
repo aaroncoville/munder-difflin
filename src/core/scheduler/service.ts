@@ -56,6 +56,8 @@ export interface SchedulerServiceOptions {
   /** Told after every tick which tasks are paused because their runs' cost rows could not be written, for the task
    *  board. */
   onPaused?: (paused: Array<{ taskId: string; runs: string[] }>) => void;
+  /** Told why the scheduler did not start, when it is on but cannot start (core.db cannot be opened). */
+  onNotStarted?: (why: string) => void;
   /** Where the service reports what it did (log rows with a `kind`). */
   log: (event: Record<string, unknown>) => void;
   now?: () => number;
@@ -113,7 +115,16 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
     return null;
   }
   const now = o.now ?? Date.now;
-  const store = o.openStore();
+  let store: SchedulerStore;
+  try {
+    store = o.openStore();
+  } catch (e) {
+    // A scheduler that cannot start never takes its caller down: it stays off and says why.
+    const reason = `core.db could not be opened: ${(e as Error).message}`;
+    o.log({ kind: 'scheduler-not-started', reason });
+    try { o.onNotStarted?.(reason); } catch { /* best effort */ }
+    return null;
+  }
   let stopped = false;
   let timer: unknown = null;
   const active = new Set<Promise<void>>();
