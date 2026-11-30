@@ -51,7 +51,9 @@
  *    mail moves from the first to the second, so a message the router moves in between is still seen.
  * A run whose cost row or done mail cannot be written (the ledger or the seat's outbox refuses it) stays "ran" with
  * the reason stored and shown in the status, is reported on each tick, and is tried again; it does not hold up the
- * task's later slots. A clock that ran ahead and claimed a future slot is reported on each tick until that slot's time.
+ * task's later slots, except that once MAX_UNRECORDED_RUNS of a task's runs have spent with their cost rows unwritten,
+ * the task is paused: no run of it starts until they are recorded. The pause is reported on each tick, shown in the
+ * status, and sent to god once from the seat's outbox. A clock that ran ahead and claimed a future slot is reported on each tick until that slot's time.
  *
  * One window is left: a crash after the runner's process has ended but before its outcome is stored (one synchronous
  * SQLite write) leaves the run "running" with a process that is gone, so it counts as an interrupted attempt and is
@@ -127,6 +129,9 @@ export const DEFAULT_LEASE_MS = 120_000;
 /** How many times one run's runner may be started before a run interrupted again is marked failed. */
 export const MAX_RUN_ATTEMPTS = 2;
 
+/** How many of a task's runs may have spent with their cost rows unwritten before the task is paused. */
+export const MAX_UNRECORDED_RUNS = 2;
+
 /** The longest one process start-time read may take (it runs ps on macOS). */
 const START_READ_MS = 500;
 
@@ -159,6 +164,8 @@ export interface TickReport {
   /** Tasks whose newest run is for a slot after the clock's reading: a clock that ran ahead claimed it. No earlier slot
    *  fires after a later one, so the task runs nothing until that slot's time comes; this says so on every tick. */
   ahead: Array<{ taskId: string; slot: string; slotAt: number; reason: string }>;
+  /** Tasks paused because MAX_UNRECORDED_RUNS of their runs have spent with their cost rows unwritten: the runs. */
+  paused: Array<{ taskId: string; runs: string[]; reason: string }>;
 }
 
 /** The lease was taken over while this holder was still working. */
@@ -241,7 +248,7 @@ export class Scheduler {
 
   /** Resumes every unfinished run and claims and runs every due slot, each task under its lease, all at once. */
   async tick(): Promise<TickReport> {
-    const report: TickReport = { ran: [], skipped: [], errors: [], ahead: [] };
+    const report: TickReport = { ran: [], skipped: [], errors: [], ahead: [], paused: [] };
     await Promise.all(this.store.tasks().map((t) => this.tickTask(t.def.id, t.createdAt, report)));
     return report;
   }
@@ -294,6 +301,7 @@ export class Scheduler {
         const end = this.finish(done, lease, problem);
         if (end !== 'ran') report.ran.push({ taskId, runId: done.id, slot: done.slot, state: end });
       }
+      if (this.paused(def, report, problem)) return;
       let run = this.openRun(taskId);
       if (run && run.state === 'claimed' && run.notBefore !== null && run.notBefore > now) {
         const due = this.dueSlot(def, createdAt, now);
@@ -328,6 +336,7 @@ export class Scheduler {
       }
       const end = await this.execute(run, lease, problem);
       report.ran.push({ taskId, runId: run.id, slot: run.slot, state: end });
+      this.paused(def, report, problem);
     } catch (e) {
       report.errors.push({ taskId, error: (e as Error).message });
     } finally {
@@ -479,6 +488,33 @@ export class Scheduler {
     return 'done';
   }
 
+  /** Whether the task is paused because MAX_UNRECORDED_RUNS of its runs have spent with their cost rows unwritten;
+   *  when it is, the pause is reported and god is told (once). */
+  private paused(def: ScheduledTask, report: TickReport, problem: (error: string) => void): boolean {
+    const unrecorded = unrecordedRuns(this.store, def.id);
+    if (unrecorded.length < MAX_UNRECORDED_RUNS) return false;
+    const runs = unrecorded.map((r) => r.id);
+    report.paused.push({ taskId: def.id, runs, reason: `task ${def.id}: paused, because ${runs.length} of its runs (${runs.join(', ')}) have spent and their cost rows could not be written; `
+      + 'no run of it starts until they are recorded, which is tried on every tick' });
+    try { this.notifyPaused(def, unrecorded); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
+    return true;
+  }
+
+  /** Tells god, once per pause, that the task is paused: from the seat's outbox, under an id derived from the run
+   *  that paused it, so a later tick finds it there (or filed under .sent) and does not write it again. */
+  private notifyPaused(def: ScheduledTask, unrecorded: StoredRun[]): void {
+    const last = unrecorded[unrecorded.length - 1];
+    const id = `${new Date(last.claimedAt).toISOString().replace(/[:.]/g, '-')}-scheduled-paused-${last.id}`;
+    if (mailWritten(join(this.o.hiveRoot, 'agents', def.agentId, 'outbox'), id)) return;
+    const body = [
+      `The scheduled task ${def.id} is paused: ${unrecorded.length} of its runs have spent, and their cost rows could not be written to the cost ledger.`,
+      ...unrecorded.map((r) => `- ${r.id} (slot ${r.slot}): ${r.effectsError ?? 'no reason stored'}`),
+      '',
+      'No run of the task starts until these rows are recorded. They are tried again on every tick, and the task goes on by itself once they are.',
+    ].join('\n');
+    writeOutboxMessage(this.o.hiveRoot, def.agentId, { id, to: 'god', act: 'inform', subject: `Scheduled task ${def.id} paused: its cost rows cannot be written`, body, created_at: new Date(this.now()).toISOString() });
+  }
+
   /** Ends a run the CLI stopped because of a usage limit: when the limit's reset time is known, a run of its own for
    *  the same slot, with the same frozen definition, is queued to start then, in the same write that ends this one. */
   private requeue(run: StoredRun, lease: HeldLease, resetAt: number | null): StoredRun['state'] {
@@ -553,6 +589,11 @@ export class Scheduler {
   }
 }
 
+/** The task's runs that have spent (their runner finished) and whose cost row the ledger refused. */
+function unrecordedRuns(store: SchedulerStore, taskId: string): StoredRun[] {
+  return store.runs(taskId).filter((r) => r.state === 'ran' && r.costState === 'pending' && r.effectsError !== null);
+}
+
 /** The task's newest run, when its slot lies after `now`. */
 function newestAhead(store: SchedulerStore, taskId: string, now: number): { slot: string; slotAt: number } | null {
   const r = store.db.prepare('SELECT slot, slot_at FROM scheduler_runs WHERE task_id = ? ORDER BY slot_at DESC LIMIT 1').get(taskId) as Record<string, unknown> | undefined;
@@ -566,6 +607,8 @@ export interface SchedulerStatus {
   ahead: Array<{ taskId: string; slot: string; slotAt: number }>;
   /** Runs claimed but not yet done or failed. */
   openRuns: Array<Pick<StoredRun, 'id' | 'taskId' | 'slot' | 'state' | 'attempt' | 'runner' | 'effectsError' | 'notBefore'>>;
+  /** Tasks paused because their runs' cost rows could not be written (see TickReport.paused), with those runs. */
+  paused: Array<{ taskId: string; runs: string[] }>;
 }
 
 /** What the scheduler is doing, for a caller to read: a hung holder shows as a lease in state "hung". */
@@ -575,5 +618,9 @@ export function schedulerStatus(store: SchedulerStore, o: { now?: number; startT
     ahead: store.tasks().flatMap((t) => { const a = newestAhead(store, t.def.id, o.now ?? Date.now()); return a ? [{ taskId: t.def.id, ...a }] : []; }),
     openRuns: store.runs().filter((r) => r.state !== 'done' && r.state !== 'failed')
       .map((r) => ({ id: r.id, taskId: r.taskId, slot: r.slot, state: r.state, attempt: r.attempt, runner: r.runner, effectsError: r.effectsError, notBefore: r.notBefore })),
+    paused: store.tasks().flatMap((t) => {
+      const runs = unrecordedRuns(store, t.def.id).map((r) => r.id);
+      return runs.length >= MAX_UNRECORDED_RUNS ? [{ taskId: t.def.id, runs }] : [];
+    }),
   };
 }
