@@ -67,6 +67,17 @@ test('Given runs that were not stopped by a limit, when the stop is read, then t
   assert.equal(usageLimitStop(headlessRun(0, { ok: false, outcome: 'budget-stop', subtype: 'error_max_budget_usd', stdout: '' })), null, 'a budget stop');
 });
 
+test('Given a failed run whose own text quotes the limit message, or a budget stop that mentions it, when the stop is read, then neither is a limit stop', () => {
+  const quoted = headlessRun(0, { ok: false, outcome: 'failed', result: 'The log said "Claude AI usage limit reached|1795000000" earlier.', stdout: '' });
+  assert.equal(usageLimitStop(quoted), null, 'a quotation inside other text');
+  const ending = headlessRun(0, { ok: false, outcome: 'failed', result: 'The last line of the log was: Claude AI usage limit reached|1795000000', stdout: '' });
+  assert.equal(usageLimitStop(ending), null, 'a quotation that ends the text');
+  const budget = headlessRun(0, { ok: false, outcome: 'budget-stop', subtype: 'error_max_budget_usd', result: 'Claude AI usage limit reached|1795000000', stdout: '' });
+  assert.equal(usageLimitStop(budget), null, 'a budget stop');
+  const event = headlessRun(0, { ok: false, outcome: 'budget-stop', subtype: 'error_max_budget_usd', result: 'x', stdout: `${limitEvent('rejected', 1795000000)}\n` });
+  assert.equal(usageLimitStop(event), null, 'a budget stop after a limit event');
+});
+
 test('Given a run stopped by a usage limit, when ticks go on, then it is re-queued as a run of its own that starts at the reset time and not before, and each run records its own cost', LIMIT, async (t) => {
   const f = floor(t);
   const store = open(t, f);

@@ -5,8 +5,9 @@
  *  - a `rate_limit_event` line whose `rate_limit_info.status` is "rejected", with `resetsAt` in epoch seconds (the
  *    last such event in the output counts);
  *  - a result text holding "usage limit reached|<epoch seconds>".
- * A result text that says "usage limit reached" with no time is still a limit stop, with no reset time. A run that
- * succeeded is never a limit stop, whatever warnings it printed on the way.
+ * A result text that is "usage limit reached" with no time is still a limit stop, with no reset time. The text counts
+ * only when it is the whole result, so an answer that quotes it is not a limit stop. A run that succeeded, or one the
+ * budget cap stopped, is never a limit stop, whatever it printed on the way.
  */
 import type { HeadlessRun } from '../headlessSeat';
 
@@ -15,13 +16,14 @@ export interface UsageLimitStop {
   resetAt: number | null;
 }
 
-const LIMIT_TEXT = /usage limit reached(?:\|(\d{9,11}))?/i;
+/** The whole result text of a limit stop, never a phrase inside a longer answer. */
+const LIMIT_TEXT = /^\s*(?:Claude AI )?usage limit reached(?:\|(\d{9,11}))?\s*$/i;
 
 const seconds = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v * 1000 : null);
 
 /** The usage-limit stop of `run`, or null when it was not stopped by one. */
-export function usageLimitStop(run: Pick<HeadlessRun, 'ok' | 'stdout' | 'result'>): UsageLimitStop | null {
-  if (run.ok) return null;
+export function usageLimitStop(run: Pick<HeadlessRun, 'ok' | 'stdout' | 'result' | 'subtype'>): UsageLimitStop | null {
+  if (run.ok || run.subtype === 'error_max_budget_usd') return null;
   let rejected: number | null | undefined;
   for (const line of run.stdout.split('\n')) {
     if (!line.includes('rate_limit_event')) continue;
