@@ -15,6 +15,9 @@ import { DecisionsService, type DecisionsSlack, type OpenAsk } from '../core/dec
 export const KEYCHAIN_SERVICE = 'hush-house-decisions-slack';
 export const KEYCHAIN_ACCOUNT = 'bot-token';
 export const DECISIONS_INTERVAL_MS = 30_000;
+/** How long one ledger write waits for the lock. The service runs on the app's main thread, where a wait blocks
+ *  every window, so it waits as briefly as the app's own task writes and tries again on the next pass. */
+export const DECISIONS_LEDGER_WAIT_MS = 250;
 
 export interface DecisionsSettings {
   decisionsEnabled?: boolean;
@@ -71,6 +74,7 @@ export class DecisionsHost {
     if (!token) return this.say('no-token');
     this.service = new DecisionsService({
       ledgerPath, channel, userId, slack: this.deps.makeSlack(token), onAnswered: this.deps.onAnswered, log: this.deps.log,
+      ledger: { waitMs: DECISIONS_LEDGER_WAIT_MS },
     });
     this.timer = setInterval(() => { void this.tick(); }, this.deps.intervalMs ?? DECISIONS_INTERVAL_MS);
     this.timer.unref?.();

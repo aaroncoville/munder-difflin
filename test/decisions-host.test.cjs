@@ -71,3 +71,23 @@ test('the token is read from the login keychain by absolute path, with no shell,
   assert.equal(await H.readKeychainToken(run, 'linux'), null);
   assert.equal(seen.length, 1);
 });
+
+test('a ledger lock held by another process holds a pass up for a quarter of a second, not the default five', { timeout: 30_000 }, async (t) => {
+  const { spawn } = require('node:child_process');
+  const file = hiveLedger(t);
+  // Another process takes the ledger lock and keeps it for 4 s.
+  const holder = spawn(process.execPath, ['-e', `
+    const { updateTaskLedgerFile } = require(${JSON.stringify(path.join(__dirname, 'load-ts.cjs'))})('src/core/taskLedgerFile.ts');
+    updateTaskLedgerFile(process.argv[1], () => { process.stdout.write('held'); const end = Date.now() + 4000; while (Date.now() < end) {} return null; });
+  `, file], { cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => holder.kill());
+  await new Promise((resolve) => holder.stdout.once('data', resolve));
+  const { h, calls } = host(t, { decisionsEnabled: true, decisionsSlackChannel: 'C', decisionsSlackUserId: 'U' }, 'xoxb-fake', file);
+  const started = Date.now();
+  await h.start();
+  // start() begins the first pass; wait for it to finish.
+  while (h.running) await new Promise((resolve) => setTimeout(resolve, 10));
+  const took = Date.now() - started;
+  assert.equal(calls.posts, 1, 'the ask was posted; recording its thread waited for the lock');
+  assert.ok(took < 2_000, `the pass waited ${took} ms for the lock`);
+});
