@@ -98,6 +98,7 @@ import { PrivateDirRefused, registerPrivateDir } from '../core/privateDirs';
 import type { SchedulerService } from '../core/scheduler/service';
 import { coreDbPath, openSchedulerStore } from '../core/scheduler/store';
 import { startScheduledRuns } from './scheduledRuns';
+import { quitBarrier } from './quitBarrier';
 import { sourceCheckout } from '../core/repoInstructions';
 import { SeatSettingsRefused } from '../core/seatSettings';
 import { relocationEnv } from '../core/launchLine';
@@ -6317,16 +6318,17 @@ app.on('will-quit', (e) => {
   const finish = (): void => app.exit(0);
   // No hive git may outlive the app: one still holding the index lock at the next launch would leave two writers.
   // stopCommits bounds itself (a short grace, then the git is stopped and waited for).
-  Promise.all([
-    Promise.race([
+  // Every member is waited for until it settles: one that fails never cuts the others short (quitBarrier.ts).
+  void quitBarrier([
+    () => Promise.race([
       analytics.endSession(),
       new Promise<void>((r) => setTimeout(r, 1200))
     ]),
-    stopHiveCommits(),
+    () => stopHiveCommits(),
     // A scheduled run in flight is stopped and recorded before the app exits (core/scheduler/service.ts stop), so the
     // next start neither adopts nor repeats it. Bounded inside stop().
-    scheduledRuns ? scheduledRuns.stop() : Promise.resolve(),
+    () => (scheduledRuns ? scheduledRuns.stop() : undefined),
     // A decisions pass in flight finishes its writes before the app exits; bounded inside stop().
-    decisionsHost.stop()
-  ]).then(finish, finish);
+    () => decisionsHost.stop()
+  ], finish);
 });
