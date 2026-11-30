@@ -145,15 +145,99 @@ test('stop() resolves only once the pass in flight has finished, and no pass sta
   assert.equal(calls.posts, 1, 'no pass after stop');
 });
 
-test('stop() gives up after its bound and says so; start() then says it is busy', async (t) => {
+test('stop() gives up after its bound and says so', async (t) => {
   const { h, calls } = latched(t, 50);
   await h.start();
   await until(() => calls.posts === 1);
   assert.equal(await h.stop(), false);
-  assert.equal(await h.start(), 'busy');
+  assert.equal(h.running, true);
 });
 
 test('stop() with nothing running resolves at once', async (t) => {
   const { h } = host(t, {});
   assert.equal(await h.stop(), true);
+});
+
+// ---- stop() also cancels a start() that is still on its way ----
+
+/** A host whose keychain read and Slack post each wait on a latch the test opens. */
+function gated(t, stopBoundMs) {
+  const ledger = hiveLedger(t);
+  const latch = () => { let open; const p = new Promise((r) => { open = r; }); return { p, open }; };
+  const token = latch();
+  const post = latch();
+  const calls = { token: 0, slack: 0, posts: 0, finished: 0 };
+  const states = [];
+  const h = new H.DecisionsHost({
+    settings: () => ({ decisionsEnabled: true, decisionsSlackChannel: 'C', decisionsSlackUserId: 'U' }),
+    ledgerPath: () => ledger,
+    dataDir: () => path.dirname(ledger),
+    readToken: async () => { calls.token++; await token.p; return 'xoxb-fake'; },
+    makeSlack: () => {
+      calls.slack++;
+      return {
+        whoami: async () => ({ ok: true, botId: 'B1' }),
+        post: async () => { calls.posts++; await post.p; calls.finished++; return { ok: true, ts: '1.1' }; },
+        reply: async () => ({ ok: true }),
+        replies: async () => ({ ok: true, messages: [] }),
+      };
+    },
+    log: (e) => { if (e.event === 'host') states.push(e.state); },
+    intervalMs: 60_000,
+    stopBoundMs,
+  });
+  t.after(() => { token.open(); post.open(); return h.stop(); });
+  return { h, calls, states, openToken: token.open, openPost: post.open };
+}
+
+test('a stop() while start() reads the token cancels the start: no service, no pass', async (t) => {
+  const { h, calls, openToken } = gated(t, 5_000);
+  const starting = h.start();
+  await until(() => calls.token === 1);
+  assert.equal(await h.stop(), true);
+  openToken();
+  assert.equal(await starting, 'stopped');
+  await h.tick();
+  assert.deepEqual([calls.slack, calls.posts, h.running], [0, 0, false]);
+});
+
+test('a stop() while start() waits for the previous pass cancels the start: no pass after the stop', async (t) => {
+  const { h, calls, openToken, openPost } = gated(t, 5_000);
+  openToken();
+  await h.start();
+  await until(() => calls.posts === 1);
+  const starting = h.start();
+  const stopping = h.stop();
+  openPost();
+  assert.equal(await stopping, true);
+  assert.equal(await starting, 'stopped');
+  await h.tick();
+  assert.deepEqual([calls.slack, calls.posts, h.running], [1, 1, false]);
+});
+
+test('a start() that finds a pass still running past the bound says busy, then starts once that pass ends', async (t) => {
+  const { h, calls, states, openToken, openPost } = gated(t, 50);
+  openToken();
+  await h.start();
+  await until(() => calls.posts === 1);
+  const starting = h.start();
+  await until(() => states.includes('busy'));
+  assert.equal(calls.slack, 1, 'no new service while the old pass runs');
+  openPost();
+  assert.equal(await starting, 'running');
+  assert.equal(calls.slack, 2);
+});
+
+test('a stop() while start() waits on a busy pass cancels it', async (t) => {
+  const { h, calls, states, openToken, openPost } = gated(t, 50);
+  openToken();
+  await h.start();
+  await until(() => calls.posts === 1);
+  const starting = h.start();
+  await until(() => states.includes('busy'));
+  const stopping = h.stop(5_000);
+  openPost();
+  assert.equal(await stopping, true);
+  assert.equal(await starting, 'stopped');
+  assert.equal(calls.slack, 1);
 });

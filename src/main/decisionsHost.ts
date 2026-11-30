@@ -28,7 +28,8 @@ export interface DecisionsSettings {
   decisionsSlackUserId?: string;
 }
 
-export type DecisionsHostState = 'off' | 'incomplete' | 'no-hive' | 'no-token' | 'running' | 'busy';
+/** `stopped`: a stop() came while start() was still on its way, and the start was dropped. */
+export type DecisionsHostState = 'off' | 'incomplete' | 'no-hive' | 'no-token' | 'running' | 'busy' | 'stopped';
 
 export interface DecisionsHostDeps {
   settings: () => DecisionsSettings;
@@ -50,15 +51,27 @@ export class DecisionsHost {
   /** The pass in progress, if any. */
   private current: Promise<void> | null = null;
   private service: DecisionsService | null = null;
+  /** Bumped by every stop(). A start() that sees it change while it awaits drops what it was starting. */
+  private generation = 0;
 
   /** True while a pass is running. */
   get running(): boolean { return this.current !== null; }
 
   constructor(private readonly deps: DecisionsHostDeps) {}
 
-  /** (Re)starts from the current settings and keychain, and says what it is doing. */
+  /**
+   * (Re)starts from the current settings and keychain, and says what it is doing. When a pass from before is still
+   * running past stop()'s bound, it says `busy` and waits for that pass to end before it goes on. A stop() made at
+   * any point before the service is set up cancels the start.
+   */
   async start(): Promise<DecisionsHostState> {
-    if (!(await this.stop())) return this.say('busy');
+    const stopped = this.stop();
+    const generation = this.generation;
+    const cancelled = (): boolean => generation !== this.generation;
+    if (!(await stopped)) {
+      this.say('busy');
+      while (this.current) await this.current;
+    }
     const s = this.deps.settings();
     if (s.decisionsEnabled !== true) return 'off';
     const channel = s.decisionsSlackChannel?.trim();
@@ -67,6 +80,7 @@ export class DecisionsHost {
     const ledgerPath = this.deps.ledgerPath();
     if (!ledgerPath) return this.say('no-hive');
     const token = await (this.deps.readToken ?? (() => readKeychainToken()))();
+    if (cancelled()) return 'stopped';
     if (!token) return this.say('no-token');
     this.service = new DecisionsService({
       ledgerPath, channel, userId, statePath: decisionsStatePath(this.deps.dataDir(), dirname(ledgerPath)), slack: this.deps.makeSlack(token), onAnswered: this.deps.onAnswered, log: this.deps.log,
@@ -84,12 +98,13 @@ export class DecisionsHost {
   }
 
   /**
-   * Stops the service: no pass starts after this is called, and the returned promise resolves once none is
-   * running. True when the service is stopped; false when a pass was still running after `boundMs`, in which case
-   * no further pass starts but the running one may still write. Anything that must not run beside a pass (moving
-   * the hive, quitting) awaits this first.
+   * Stops the service: no pass starts after this is called, a start() still on its way is cancelled, and the
+   * returned promise resolves once none is running. True when the service is stopped; false when a pass was still
+   * running after `boundMs`, in which case no further pass starts but the running one may still write. Anything that
+   * must not run beside a pass (moving the hive, quitting) awaits this first.
    */
   async stop(boundMs = this.deps.stopBoundMs ?? DECISIONS_STOP_BOUND_MS): Promise<boolean> {
+    this.generation++;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.service = null;
