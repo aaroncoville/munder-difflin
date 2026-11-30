@@ -45,6 +45,8 @@ const MALFORMED = [
   ['schedule.daily', (d) => { d.schedule = { daily: '7:19am' }; }],
   ['schedule.daily', (d) => { d.schedule = { daily: '24:00' }; }],
   ['model', (d) => { delete d.model; }],
+  ['maxBudgetUsd', (d) => { delete d.maxBudgetUsd; }],
+  ['maxBudgetUsd', (d) => { d.maxBudgetUsd = null; }],
   ['maxBudgetUsd', (d) => { d.maxBudgetUsd = 0; }],
   ['maxBudgetUsd', (d) => { d.maxBudgetUsd = '5'; }],
   ['outputFile', (d) => { d.outputFile = 'digest.md'; }],

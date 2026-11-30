@@ -94,6 +94,9 @@ import { buildWorkerLaunch } from './workerLaunch';
 import { isFolderName, RefusedRosterId, RegistryUnreadable, shortTarget } from '../core/messageTarget';
 import { HookRuntimeUnavailable } from '../core/hookRuntime';
 import { PrivateDirRefused, registerPrivateDir } from '../core/privateDirs';
+import type { SchedulerService } from '../core/scheduler/service';
+import { coreDbPath, openSchedulerStore } from '../core/scheduler/store';
+import { startScheduledRuns } from './scheduledRuns';
 import { sourceCheckout } from '../core/repoInstructions';
 import { SeatSettingsRefused } from '../core/seatSettings';
 import { relocationEnv } from '../core/launchLine';
@@ -5680,6 +5683,7 @@ function bootstrapHiveServices(): void {
   control.replaceAutoDeliveryPauses(readConfig().autoDeliveryPausedAgents ?? []);
   archiveOrphanedAgents(); // #57/#58: archive stale archived:false entries with no live PTY
   hive.startRouter();
+  startScheduledRunsOnce();
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.
@@ -6143,6 +6147,21 @@ function onSystemResume(reason: string): void {
   }, 15_000);
 }
 
+/** Scheduled headless runs (scheduledRuns.ts): off unless the scheduledRuns setting is { "enabled": true }. */
+let scheduledRuns: SchedulerService | null = null;
+function startScheduledRunsOnce(): void {
+  // Started once per app: the hive's services can be started again (after a failed move), and a second service would
+  // set a second timer. startScheduledRuns never throws, so start-up goes on whatever happens there.
+  if (scheduledRuns) return;
+  scheduledRuns = startScheduledRuns({
+    setting: readConfig().scheduledRuns,
+    userData: app.getPath('userData'),
+    registerPrivateDir,
+    hive,
+    openStore: (root) => openSchedulerStore({ path: coreDbPath({ hiveRoots: [root] }), hiveRoots: [root] }),
+  });
+}
+
 app.whenReady().then(() => {
   app.setAboutPanelOptions({ applicationName: PRODUCT_NAME, credits: UNOFFICIAL_NOTICE });
   // Realtime Michael mic-gate hygiene (rt-8 / Pam rt-10 nit): the voice session
@@ -6292,6 +6311,9 @@ app.on('will-quit', (e) => {
       analytics.endSession(),
       new Promise<void>((r) => setTimeout(r, 1200))
     ]),
-    stopHiveCommits()
+    stopHiveCommits(),
+    // A scheduled run in flight is stopped and recorded before the app exits (core/scheduler/service.ts stop), so the
+    // next start neither adopts nor repeats it. Bounded inside stop().
+    scheduledRuns ? scheduledRuns.stop() : Promise.resolve()
   ]).then(finish, finish);
 });

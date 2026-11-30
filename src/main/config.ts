@@ -207,6 +207,10 @@ export interface HarnessConfig {
   /** The merge-request pipeline's operator settings, read through pipeline/config.ts's
    *  pipelineSettings(). Absent or anything but `enabled: true` leaves the pipeline inert. */
   mrPipeline?: unknown;
+  /** Scheduled headless runs, read through core/scheduler/service.ts schedulerServiceSettings(): off unless this is
+   *  exactly { "enabled": true } (with an optional "ceilingUsd", the highest cap any one task may have). Read at
+   *  start-up. */
+  scheduledRuns?: unknown;
   /** The command we run when spawning a new agent. */
   defaultCommand: string;
   /** Default model for newly spawned agents (e.g. 'claude-sonnet-4-6[1m]'); unset = CLI default. */

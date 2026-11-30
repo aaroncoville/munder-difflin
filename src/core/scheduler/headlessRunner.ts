@@ -68,10 +68,32 @@ export interface LaunchSettingsSweep {
   error: string | null;
 }
 
-/** A launch settings file younger than this is never removed. The folder is shared by every hive, while the sweep
- *  knows one hive's runs, and a launch's file is written just before its CLI starts: a fresh file of another hive (or
- *  one whose run row is a moment behind it) would otherwise look unknown and unused. */
+/** A launch settings file younger than this is never removed: a launch's file is written just before its CLI
+ *  starts, so a fresh file may belong to a CLI the process table does not show yet. */
 export const LAUNCH_SETTINGS_MIN_AGE_MS = 10 * 60_000;
+
+/** The exact form of a launch's settings file name: the prefix, a SHA-256 digest in lowercase hex, and .json
+ *  (seatSettings.ts). Anything else in the folder is not a launch file and is never removed. */
+const LAUNCH_FILE_NAME = new RegExp(`^${LAUNCH_SETTINGS_PREFIX}[0-9a-f]{64}\\.json$`);
+
+/** Characters that may sit beside a file name inside a longer one. */
+const NAME_CHAR = /[A-Za-z0-9._-]/;
+
+/**
+ * Whether `commandLine` names the file `name` anywhere, whatever the flag form, quoting, folder spelling or position:
+ * the name holds a digest no other file shares, and a process table gives no reliable way to split arguments. Erring
+ * this way only keeps a small private file a while longer; a file removed from under a running CLI cannot be put
+ * back. The name must stand whole, so a longer name that merely contains it does not count. A plain substring search,
+ * so nothing in the name is ever read as pattern syntax.
+ */
+export function commandLineNames(commandLine: string, name: string): boolean {
+  for (let i = commandLine.indexOf(name); i !== -1; i = commandLine.indexOf(name, i + 1)) {
+    const before = i === 0 ? '' : commandLine[i - 1];
+    const after = commandLine[i + name.length] ?? '';
+    if (!NAME_CHAR.test(before) && !NAME_CHAR.test(after)) return true;
+  }
+  return false;
+}
 
 /** Run states in which a launch's settings file may still be read by its CLI. */
 const OPEN_STATES: ReadonlyArray<StoredRun['state']> = ['claimed', 'running', 'ran'];
@@ -80,12 +102,14 @@ const OPEN_STATES: ReadonlyArray<StoredRun['state']> = ['claimed', 'running', 'r
  * Removes the launch settings files a scheduler that died while its CLI ran left in the seat settings folder. For
  * a scheduler to call when it starts.
  *
- * Only files named as a launch's own (LAUNCH_SETTINGS_PREFIX) are looked at; a seat's shared settings file is never
- * touched. Each is matched to its run through core.db (every attempt of every run, by the name the adapter gives its
- * launch). A file is removed only when it is a regular file at least LAUNCH_SETTINGS_MIN_AGE_MS old, its run is over
- * or unknown to core.db, and its name appears in no running process's command line (one read of the process table):
- * an orphaned CLI may still be reading it. When the folder, the hive
- * or the table cannot be read, nothing is removed and the error says why.
+ * Only entries named exactly as a launch's own file are looked at (LAUNCH_FILE_NAME); a seat's shared settings file
+ * is never touched. Each is matched to its run through core.db (every attempt of every run, by the name the adapter
+ * gives its launch from this hive's folder). The settings folder is shared by every hive on the machine, so a file
+ * that matches none of this hive's runs is another hive's, or belongs to a run this hive no longer knows, and is
+ * kept. A file is removed only when it is a regular file at least LAUNCH_SETTINGS_MIN_AGE_MS old, its run in this
+ * hive is over, and its name appears in no running process's command line (one read of the process table): an
+ * orphaned CLI may still be reading it. When the folder, the hive or the table cannot be read, nothing is removed and
+ * the error says why.
  */
 export async function sweepLaunchSettings(o: {
   store: SchedulerStore; settingsDir: string; hiveRoot: string; processTable?: () => Promise<GroupProcRow[]>;
@@ -95,7 +119,7 @@ export async function sweepLaunchSettings(o: {
   const out: LaunchSettingsSweep = { removed: [], kept: [], error: null };
   let names: string[];
   try {
-    names = readdirSync(o.settingsDir).filter((n) => n.startsWith(LAUNCH_SETTINGS_PREFIX) && n.endsWith('.json'));
+    names = readdirSync(o.settingsDir).filter((n) => LAUNCH_FILE_NAME.test(n));
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return out;
     return { ...out, error: `the seat settings folder could not be read: ${(e as Error).message}` };
@@ -117,21 +141,14 @@ export async function sweepLaunchSettings(o: {
   } catch (e) {
     return { ...out, error: `the process table could not be read, so no launch settings file was removed: ${(e as Error).message}` };
   }
-  // By the file's name anywhere on any command line, whatever the flag form, quoting, folder spelling or position: the
-  // name holds a digest no other file shares, and a process table gives no reliable way to split arguments. Erring
-  // this way only keeps a small private file a while longer; a file removed from under a running CLI cannot be put
-  // back. The name must stand as a whole token, so a longer name that merely contains it does not count.
-  const named = (name: string): boolean => {
-    const token = new RegExp(`(?<![A-Za-z0-9._-])${name.replace(/[.]/g, '\\.')}(?![A-Za-z0-9._-])`);
-    return rows.some((r) => token.test(r.commandLine));
-  };
+  const named = (name: string): boolean => rows.some((r) => commandLineNames(r.commandLine, name));
   const now = (o.now ?? Date.now)();
   for (const name of names) {
     const file = join(o.settingsDir, name);
     const state = stateOf.get(name);
     let st;
     try { st = lstatSync(file); } catch { continue; }
-    if (!st.isFile() || now - st.mtimeMs < LAUNCH_SETTINGS_MIN_AGE_MS || (state !== undefined && OPEN_STATES.includes(state)) || named(name)) {
+    if (!st.isFile() || now - st.mtimeMs < LAUNCH_SETTINGS_MIN_AGE_MS || state === undefined || OPEN_STATES.includes(state) || named(name)) {
       out.kept.push(file);
       continue;
     }

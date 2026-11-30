@@ -1189,6 +1189,8 @@
     "dismissNotSaved": "未能移除\"{{title}}\"：{{error}}",
     "closeNotice": "关闭此消息",
     "costRowsNotSaved": "成本记录未写入 cost-ledger.jsonl，在此问题解决前不会记录花费：",
+    "scheduledTaskPaused": "计划任务 {{id}} 已暂停：其 {{count}} 次运行已产生花费，但成本记录未写入。写入后会自动继续。",
+    "schedulerNotStarted": "计划运行已开启但未能启动，在修复此问题并重新启动应用之前，不会运行任何计划任务：",
     "moveNotSaved": "未能移动\"{{title}}\"：{{error}}",
     "slackCardNotSaved": "Slack 消息\"{{title}}\"未能添加到看板，因此工作完成时不会在其会话中回复：{{error}}",
     "taskTitle": "任务",
