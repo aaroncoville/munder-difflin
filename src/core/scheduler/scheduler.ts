@@ -136,6 +136,12 @@ const REQUEUE_SUFFIX = '~limit1';
 /** How many of a task's runs may have spent with their cost rows unwritten before the task is paused. */
 export const MAX_UNRECORDED_RUNS = 2;
 
+/** The start of a run's failure when a quit stopped it. */
+export const STOPPED_BY_QUIT = 'stopped by quit';
+
+/** A run a quit stopped. */
+export interface StoppedRun { taskId: string; runId: string; slot: string; agentId: string; ranMs: number }
+
 /** The longest one process start-time read may take (it runs ps on macOS). */
 const START_READ_MS = 500;
 
@@ -241,6 +247,11 @@ export class Scheduler {
   private readonly hooks: SchedulerHooks;
   /** Tasks whose turn is going on in this process. */
   private readonly inFlight = new Set<string>();
+  /** The processes this scheduler's runners have started and not yet finished with, by run id. */
+  private readonly procs = new Map<string, { pid: number; pgid: number | null; taskId: string; slot: string; agentId: string; startedAt: number }>();
+  /** Set by stopForQuit: no runner starts, and a run whose CLI it stopped is recorded as stopped by quit. */
+  private quitting = false;
+  private readonly stopped: StoppedRun[] = [];
 
   constructor(private readonly o: SchedulerOptions) {
     this.store = o.store;
@@ -445,6 +456,7 @@ export class Scheduler {
           `the run was interrupted after each of its ${run.attempt} attempts (the scheduler stopped while its runner worked); it is not started again`, this.now(), run.id);
         return 'failed';
       }
+      if (this.quitting) return run.state;
       this.hooks.beforeRunnerStart?.();
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'running', attempt = attempt + 1, started_at = ?, runner_pid = NULL, runner_pgid = NULL, runner_host = NULL, runner_started = NULL, runner_marker = NULL WHERE id = ?", this.now(), run.id);
       const beat = setInterval(() => { try { renewLease(this.store, lease, this.now()); } catch { /* the next beat tries again */ } }, this.heartbeatMs);
@@ -453,16 +465,31 @@ export class Scheduler {
         const started = run;
         outcome = await this.o.runner({
           runId: run.id, taskId: run.taskId, slot: run.slot, snapshot: run.snapshot, maxBudgetUsd: run.snapshot.maxBudgetUsd, attempt: run.attempt + 1,
-          onProcess: (proc) => this.recordRunner(started, lease, proc, problem),
+          onProcess: (proc) => {
+            this.procs.set(started.id, { ...proc, taskId: started.taskId, slot: started.slot, agentId: started.snapshot.agentId, startedAt: this.now() });
+            this.recordRunner(started, lease, proc, problem);
+          },
           onLaunch: (marker) => this.guarded(lease, 'UPDATE scheduler_runs SET runner_marker = ? WHERE id = ?', marker, started.id),
         });
         if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');
       } catch (e) {
+        this.procs.delete(run.id);
         this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?", `the runner failed: ${(e as Error).message}`, this.now(), run.id);
         return 'failed';
       } finally {
         clearInterval(beat);
       }
+      const proc = this.procs.get(run.id);
+      if (this.quitting && !outcome.run.ok) {
+        const ranMs = proc ? this.now() - proc.startedAt : 0;
+        this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, cost_state = 'none', cost_reason = ?, mail_state = 'none', ended_at = ? WHERE id = ?",
+          `${STOPPED_BY_QUIT}: the app quit while the run's CLI was working, so its process group was stopped after ${Math.round(ranMs / 1000)} s; the slot is not run again`,
+          'stopped by quit before the CLI reported its cost, so what it spent is unknown', this.now(), run.id);
+        this.stopped.push({ taskId: run.taskId, runId: run.id, slot: run.slot, agentId: run.snapshot.agentId, ranMs });
+        this.procs.delete(run.id);
+        return 'failed';
+      }
+      this.procs.delete(run.id);
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'ran', outcome = ? WHERE id = ?", JSON.stringify(outcome), run.id);
       this.hooks.afterRunnerResult?.();
       run = this.store.run(run.id) as StoredRun;
@@ -506,6 +533,32 @@ export class Scheduler {
       + 'no run of it starts until they are recorded, which is tried on every tick' });
     try { this.notifyPaused(def, unrecorded); } catch (e) { problem(`task ${def.id}: god could not be told it is paused: ${(e as Error).message}`); }
     return true;
+  }
+
+  /**
+   * For a normal quit: no runner starts from now on, and the process group of every run this scheduler's runners are
+   * working on is sent SIGTERM, then SIGKILL after `termGraceMs` if anything in it is left. Resolves once every such
+   * run has been recorded (as stopped by quit, unless its CLI finished first), or after `waitMs`, with the runs it
+   * stopped. A run cannot yet outlive the app: its CLI's result is read from a pipe the app holds.
+   */
+  async stopForQuit(o: { termGraceMs?: number; waitMs?: number } = {}): Promise<StoppedRun[]> {
+    this.quitting = true;
+    const signal = (sig: NodeJS.Signals): void => {
+      for (const p of this.procs.values()) {
+        try { process.kill(p.pgid !== null && p.pgid > 1 ? -p.pgid : p.pid, sig); } catch { /* already gone */ }
+      }
+    };
+    const until = async (done: () => boolean, ms: number): Promise<void> => {
+      const end = Date.now() + ms;
+      while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    };
+    const waitMs = o.waitMs ?? 5000;
+    const start = Date.now();
+    signal('SIGTERM');
+    await until(() => this.procs.size === 0, Math.min(o.termGraceMs ?? 2000, waitMs));
+    if (this.procs.size) signal('SIGKILL');
+    await until(() => this.procs.size === 0, Math.max(0, waitMs - (Date.now() - start)));
+    return this.stopped.slice();
   }
 
   /** Tells god, once per pause, that the task is paused: from the seat's outbox, under an id derived from the run
@@ -621,6 +674,8 @@ export interface SchedulerStatus {
   openRuns: Array<Pick<StoredRun, 'id' | 'taskId' | 'slot' | 'state' | 'attempt' | 'runner' | 'effectsError' | 'notBefore'>>;
   /** Tasks paused because their runs' cost rows could not be written (see TickReport.paused), with those runs. */
   paused: Array<{ taskId: string; runs: string[] }>;
+  /** Tasks whose newest run a quit stopped (stopForQuit): its spend is unknown and its slot is not run again. */
+  stoppedByQuit: Array<{ taskId: string; runId: string; slot: string; failure: string }>;
 }
 
 /** What the scheduler is doing, for a caller to read: a hung holder shows as a lease in state "hung". */
@@ -633,6 +688,10 @@ export function schedulerStatus(store: SchedulerStore, o: { now?: number; startT
     paused: store.tasks().flatMap((t) => {
       const runs = unrecordedRuns(store, t.def.id).map((r) => r.id);
       return runs.length >= MAX_UNRECORDED_RUNS ? [{ taskId: t.def.id, runs }] : [];
+    }),
+    stoppedByQuit: store.tasks().flatMap((t) => {
+      const last = store.runs(t.def.id).pop();
+      return last && last.state === 'failed' && last.failure?.startsWith(STOPPED_BY_QUIT) ? [{ taskId: t.def.id, runId: last.id, slot: last.slot, failure: last.failure }] : [];
     }),
   };
 }

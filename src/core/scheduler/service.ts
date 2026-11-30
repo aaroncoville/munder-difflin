@@ -10,12 +10,15 @@
  *  - removes launch settings files a scheduler that died while its CLI ran left behind (sweepLaunchSettings);
  *  - ticks at once, then every tickMs. Ticking at once is the missed-run policy: a slot that fell due while the app
  *    was not running, or the machine was asleep, runs when the app is next up, once, and only the latest such slot
- *    (the scheduler claims only the latest slot at or before now). A tick still going when the timer fires is not
- *    joined by a second one.
+ *    (the scheduler claims only the latest slot at or before now). Ticks may overlap, so a long run never holds back
+ *    another task's slot; the scheduler never starts a task one of its ticks is still running.
+ * Its handle exists before anything runs, and stop() is safe at any moment: it ends ticking, waits a bounded time for
+ * the ticks going on to finish their writes, and closes the store. It does not wait for, or stop, a run's CLI.
  * Definitions are read once, at start; a changed definition takes effect when the scheduler is next started.
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { writeOutboxMessage } from '../headlessStream';
 import type { GroupProcRow } from '../processGroups';
 import { sweepLaunchSettings } from './headlessRunner';
 import { Scheduler, type Runner } from './scheduler';
@@ -60,9 +63,13 @@ export interface SchedulerServiceOptions {
 }
 
 export interface SchedulerService {
-  /** One tick now (the timer's own), unless one is still going. */
+  /** Settles once the definitions are read, the sweep is done and the first tick has run. */
+  ready: Promise<void>;
+  /** One tick now (the timer's own). Nothing, once stopped. */
   tick: () => Promise<void>;
-  stop: () => void;
+  /** Stops ticking, waits up to `graceMs` (SCHEDULER_STOP_GRACE_MS) for the ticks going on, then closes the store.
+   *  Safe to call at any moment, and more than once. */
+  stop: (graceMs?: number) => Promise<void>;
 }
 
 /** Reads the task folder into the store; returns nothing, reporting each refused file through `log`. */
@@ -88,9 +95,14 @@ function loadTasks(o: SchedulerServiceOptions, store: SchedulerStore, now: numbe
   for (const t of store.tasks()) if (!kept.has(t.def.id)) store.removeTask(t.def.id);
 }
 
-/** Starts the scheduler when its setting is on; resolves once its first tick is done. Null when it is off, or when no
- *  hive is open. */
-export async function startSchedulerService(o: SchedulerServiceOptions): Promise<SchedulerService | null> {
+/** How long stop() waits for the ticks going on to finish their own writes before it closes the store. It never waits
+ *  for a run's CLI: a run in flight when the app quits keeps running. */
+export const SCHEDULER_STOP_GRACE_MS = 5000;
+
+/** Starts the scheduler when its setting is on, and returns its handle at once, before anything runs, so the caller
+ *  can stop it at any moment; `ready` settles once the first tick is done. Null when it is off, or when no hive is
+ *  open. */
+export function startSchedulerService(o: SchedulerServiceOptions): SchedulerService | null {
   if (!o.settings.enabled) return null;
   const hiveRoot = o.hiveRoot();
   if (!hiveRoot) {
@@ -99,34 +111,80 @@ export async function startSchedulerService(o: SchedulerServiceOptions): Promise
   }
   const now = o.now ?? Date.now;
   const store = o.openStore();
-  loadTasks(o, store, now());
-  const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
-  if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
-  const scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable });
-  let going = false;
-  const tick = async (): Promise<void> => {
-    if (going) {
-      o.log({ kind: 'scheduler-tick-skipped', reason: 'the previous tick is still going' });
-      return;
-    }
-    going = true;
-    try {
-      const r = await scheduler.tick();
-      if (r.ran.length || r.skipped.length || r.errors.length || r.ahead.length || r.paused.length) {
-        o.log({ kind: 'scheduler-tick', ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused });
+  let stopped = false;
+  let timer: unknown = null;
+  const active = new Set<Promise<void>>();
+  let lastLogged = '';
+  let scheduler: Scheduler | null = null;
+
+  // Ticks may overlap: a run that takes longer than the timer's period must not hold back other tasks' slots. The
+  // scheduler itself never starts a task that one of its ticks is still running.
+  const tick = (): Promise<void> => {
+    if (stopped || !scheduler) return Promise.resolve();
+    const s = scheduler;
+    const p = (async () => {
+      try {
+        const r = await s.tick();
+        const row = { ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused };
+        // A state that lasts (a run waiting for a limit to reset, a paused task, a clock ahead) is logged when it
+        // starts and when it changes, not on every tick.
+        const key = JSON.stringify({ ...row, ahead: r.ahead.map((x) => [x.taskId, x.slot]) });
+        if ((r.ran.length || r.skipped.length || r.errors.length || r.ahead.length || r.paused.length) && key !== lastLogged) o.log({ kind: 'scheduler-tick', ...row });
+        lastLogged = key;
+      } catch (e) {
+        if (!stopped) o.log({ kind: 'scheduler-tick-failed', reason: (e as Error).message });
       }
-    } catch (e) {
-      o.log({ kind: 'scheduler-tick-failed', reason: (e as Error).message });
-    } finally {
-      going = false;
-    }
+    })();
+    active.add(p);
+    void p.finally(() => active.delete(p));
+    return p;
   };
-  await tick();
-  const handle = (o.setInterval ?? setInterval)(() => { void tick(); }, o.tickMs ?? SCHEDULER_TICK_MS);
+
+  const ready = (async () => {
+    try {
+      loadTasks(o, store, now());
+      const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
+      if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
+      if (stopped) return;
+      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable });
+      timer = (o.setInterval ?? setInterval)(() => { void tick(); }, o.tickMs ?? SCHEDULER_TICK_MS);
+      await tick();
+    } catch (e) {
+      if (!stopped) o.log({ kind: 'scheduler-not-started', reason: (e as Error).message });
+    }
+  })();
+
   return {
+    ready,
     tick,
-    stop: () => {
-      (o.clearInterval ?? ((h) => clearInterval(h as NodeJS.Timeout)))(handle);
+    stop: async (graceMs = SCHEDULER_STOP_GRACE_MS) => {
+      if (stopped) return;
+      stopped = true;
+      if (timer !== null) (o.clearInterval ?? ((h) => clearInterval(h as NodeJS.Timeout)))(timer);
+      // Runs in flight are stopped and recorded before the store closes, so none is left "running" for the next start
+      // to adopt or run again.
+      const quit = scheduler ? await scheduler.stopForQuit({ waitMs: graceMs }) : [];
+      if (quit.length) {
+        try {
+          const at = new Date(now()).toISOString();
+          writeOutboxMessage(hiveRoot, quit[0].agentId, {
+            id: `${at.replace(/[:.]/g, '-')}-scheduled-quit-${quit[0].runId}`, to: 'god', act: 'inform', created_at: at,
+            subject: `Scheduled runs stopped by quit: ${quit.map((q) => q.taskId).join(', ')}`,
+            body: [
+              'The app quit while these scheduled runs were working, so their CLIs were stopped. What they spent is unknown (no cost row), and their slots are not run again.',
+              ...quit.map((q) => `- task ${q.taskId}, run ${q.runId} (slot ${q.slot}), ran ${Math.round(q.ranMs / 1000)} s`),
+            ].join('\n'),
+          });
+        } catch (e) {
+          o.log({ kind: 'scheduler-quit-mail-failed', reason: (e as Error).message });
+        }
+      }
+      let late: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled([ready, ...active]),
+        new Promise<void>((r) => { late = setTimeout(r, graceMs); }),
+      ]);
+      clearTimeout(late);
       store.close();
     },
   };

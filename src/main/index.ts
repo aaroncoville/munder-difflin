@@ -6097,13 +6097,16 @@ function onSystemResume(reason: string): void {
  *  app's, which no agent can write, so no agent can schedule a run. */
 let scheduledRuns: SchedulerService | null = null;
 function startScheduledRuns(): void {
+  // Started once per app: the hive's services can be started again (after a failed move), and a second service would
+  // set a second timer.
+  if (scheduledRuns) return;
   const settings = schedulerServiceSettings(readConfig().scheduledRuns);
   if (!settings.enabled) return;
   const userData = app.getPath('userData');
   const tasksDir = join(userData, 'scheduled-tasks');
   registerPrivateDir(tasksDir, 'the scheduled tasks folder');
   const log = (event: Record<string, unknown>): void => { try { hive.appendLog(event); } catch { /* best effort */ } };
-  startSchedulerService({
+  scheduledRuns = startSchedulerService({
     settings, tasksDir, log,
     hiveRoot: () => hive.root(),
     settingsDir: join(userData, 'seat-settings'),
@@ -6112,7 +6115,7 @@ function startScheduledRuns(): void {
       return openSchedulerStore({ path: coreDbPath({ hiveRoots: [root] }), hiveRoots: [root] });
     },
     runner: () => headlessStreamRunner(hive.scheduledRunSeat()),
-  }).then((s) => { scheduledRuns = s; }, (e) => log({ kind: 'scheduler-not-started', reason: (e as Error).message }));
+  });
 }
 
 app.whenReady().then(() => {
@@ -6248,7 +6251,6 @@ app.on('window-all-closed', () => {
 let analyticsFlushed = false;
 app.on('will-quit', (e) => {
   try { writeRootsDryRun.flushAll(); } catch { /* best-effort */ }
-  try { scheduledRuns?.stop(); scheduledRuns = null; } catch { /* best-effort */ }
   // Cost rows still queued for the ledger's lock: written now, or reported in log.jsonl.
   try { hive.flushCostLedger(); } catch (err) { console.error('[hive] flushCostLedger:', err); }
   if (analyticsFlushed) return;
@@ -6262,6 +6264,9 @@ app.on('will-quit', (e) => {
       analytics.endSession(),
       new Promise<void>((r) => setTimeout(r, 1200))
     ]),
-    stopHiveCommits()
+    stopHiveCommits(),
+    // A scheduled run in flight is stopped and recorded before the app exits (core/scheduler/service.ts stop), so the
+    // next start neither adopts nor repeats it. Bounded inside stop().
+    scheduledRuns ? scheduledRuns.stop() : Promise.resolve()
   ]).then(finish, finish);
 });

@@ -56,7 +56,8 @@ test('Given no setting, or any setting but enabled true, when the settings are r
 test('Given the scheduler off, when the app starts it with a task long overdue, then it opens no database, builds no runner, starts no run and sets no timer', LIMIT, async (t) => {
   const s = setup(t, { 'scan.json': {} });
   fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
-  const service = await V.startSchedulerService({ ...s.o, settings: V.schedulerServiceSettings(undefined) });
+  const service = V.startSchedulerService({ ...s.o, settings: V.schedulerServiceSettings(undefined) });
+  if (service) await service.ready;
   assert.equal(service, null);
   assert.deepEqual([s.opened.length, s.built.length, s.timers.length, calls(s.f).length], [0, 0, 0, 0]);
 });
@@ -67,8 +68,9 @@ test('Given a task whose slots fell due three times while the app was not runnin
   store.putTask(taskDef(s.f), at(0, 6));
   store.close();
   fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
-  const service = await V.startSchedulerService({ ...s.o, now: () => at(3, 9) });
-  t.after(() => service.stop());
+  const service = V.startSchedulerService({ ...s.o, now: () => at(3, 9) });
+  if (service) await service.ready;
+  t.after(() => service.stop(0));
   assert.deepEqual(calls(s.f).map((l) => l.split(' ')[1]), ['2026-11-23T07:19']);
   assert.equal(s.timers.length, 1);
   assert.equal(s.timers[0].ms, 60_000);
@@ -82,8 +84,9 @@ test('Given definitions in the task folder, when the scheduler starts, then each
   fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(good));
   fs.writeFileSync(path.join(s.o.tasksDir, 'nocap.json'), JSON.stringify({ ...taskDef(s.f, { id: 'nocap' }), maxBudgetUsd: undefined }));
   fs.writeFileSync(path.join(s.o.tasksDir, 'notes.txt'), 'not a task');
-  const service = await V.startSchedulerService(s.o);
-  t.after(() => service.stop());
+  const service = V.startSchedulerService(s.o);
+  if (service) await service.ready;
+  t.after(() => service.stop(0));
   assert.deepEqual(s.opened[0].tasks().map((x) => x.def.id), ['daily-scan']);
   const refused = s.logged.filter((e) => e.kind === 'scheduler-task-refused');
   assert.equal(refused.length, 1);
@@ -94,8 +97,9 @@ test('Given definitions in the task folder, when the scheduler starts, then each
 test('Given a ceiling in the setting, when a definition\'s cap is above it, then that task is refused', LIMIT, async (t) => {
   const s = setup(t, {});
   fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f, { maxBudgetUsd: 9 })));
-  const service = await V.startSchedulerService({ ...s.o, settings: V.schedulerServiceSettings({ enabled: true, ceilingUsd: 5 }) });
-  t.after(() => service.stop());
+  const service = V.startSchedulerService({ ...s.o, settings: V.schedulerServiceSettings({ enabled: true, ceilingUsd: 5 }) });
+  if (service) await service.ready;
+  t.after(() => service.stop(0));
   assert.deepEqual(s.opened[0].tasks(), []);
   assert.match(s.logged.find((e) => e.kind === 'scheduler-task-refused').reason, /ceiling of 5/);
 });
@@ -105,30 +109,68 @@ test('Given a task whose definition file has been removed, when the scheduler st
   const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
   store.putTask(taskDef(s.f), at(0, 6));
   store.close();
-  const service = await V.startSchedulerService(s.o);
-  t.after(() => service.stop());
+  const service = V.startSchedulerService(s.o);
+  if (service) await service.ready;
+  t.after(() => service.stop(0));
   assert.deepEqual(s.opened[0].tasks(), []);
   assert.equal(calls(s.f).length, 0);
 });
 
-test('Given a tick still going when the timer fires, when it fires, then no second tick starts beside it', LIMIT, async (t) => {
+test('Given one task\'s run still going when the timer fires, when it fires, then another task\'s due slot runs meanwhile and the first task is not started again', LIMIT, async (t) => {
   let release;
   const gate = new Promise((r) => { release = r; });
-  let started = 0;
+  const started = [];
   const clock = { now: at(1, 7) };
   const s = setup(t, {});
   fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
+  fs.writeFileSync(path.join(s.o.tasksDir, 'later.json'), JSON.stringify(taskDef(s.f, { id: 'later', schedule: { daily: '07:30' } })));
   const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
   store.putTask(taskDef(s.f), at(1, 6));
+  store.putTask(taskDef(s.f, { id: 'later', schedule: { daily: '07:30' } }), at(1, 6));
   store.close();
-  const service = await V.startSchedulerService({ ...s.o, runner: () => async () => { started++; await gate; return { run: headlessRun(), done: true, doneReason: null }; }, now: () => clock.now });
-  t.after(() => service.stop());
-  assert.equal(started, 0, 'nothing was due at start');
+  const service = V.startSchedulerService({ ...s.o, now: () => clock.now, runner: () => async (job) => {
+    started.push(job.taskId);
+    if (job.taskId === 'daily-scan') await gate;
+    return { run: headlessRun(), done: true, doneReason: null };
+  } });
+  await service.ready;
+  t.after(() => service.stop(0));
   clock.now = at(1, 7, 20);
   const first = s.timers[0].fn();
-  const second = s.timers[0].fn();
+  await new Promise((r) => setTimeout(r, 50));
+  clock.now = at(1, 7, 31);
+  await s.timers[0].fn();
+  assert.deepEqual(started, ['daily-scan', 'later'], 'the later task ran while the first was still going, and the first was not started twice');
   release();
-  await Promise.all([first, second]);
-  assert.equal(started, 1);
-  assert.equal(s.logged.filter((e) => e.kind === 'scheduler-tick-skipped').length, 1);
+  await first;
+});
+
+test('Given a state that lasts, when ticks go on, then it is logged when it starts and when it changes, not on every tick', LIMIT, async (t) => {
+  const s = setup(t, {});
+  fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
+  const clock = { now: at(1, 7, 20) };
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.putTask(taskDef(s.f), at(0, 6));
+  // A clock that ran ahead claimed a slot a week out: reported on every tick until then.
+  store.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at) VALUES ('r-ahead', 'daily-scan', '2026-11-28T07:19', ?, 'done', ?, 1)`).run(at(8, 7, 19), JSON.stringify(taskDef(s.f)));
+  store.close();
+  const service = V.startSchedulerService({ ...s.o, now: () => clock.now });
+  await service.ready;
+  t.after(() => service.stop(0));
+  for (let i = 0; i < 5; i++) { clock.now += 60_000; await s.timers[0].fn(); }
+  assert.equal(s.logged.filter((e) => e.kind === 'scheduler-tick').length, 1);
+});
+
+test('Given the scheduler stopped before its first tick, when it is stopped, then nothing runs and the store is closed', LIMIT, async (t) => {
+  const s = setup(t, {});
+  fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.putTask(taskDef(s.f), at(0, 6));
+  store.close();
+  const service = V.startSchedulerService(s.o);
+  await service.stop();
+  await service.ready;
+  assert.equal(calls(s.f).length, 0);
+  assert.equal(s.opened[0].db.isOpen, false);
+  assert.equal(s.timers.length, 0, 'no timer was set');
 });
