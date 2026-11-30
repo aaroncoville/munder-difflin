@@ -168,6 +168,20 @@ test('the CLI uses only this hive\'s record: another hive\'s, copied in, counts 
   assert.equal(ok.code, 0);
 });
 
+test('reset-lost clears a lost mark and starts a new cut-off; it changes nothing otherwise', async (t) => {
+  const { dir, state } = hive(t);
+  const now = () => new Date('2026-12-01T00:00:00.000Z');
+  assert.equal((await run(['--hive', dir, 'decisions', 'reset-lost', '--state', state], { now })).code, 1, 'no record');
+  fs.writeFileSync(state, JSON.stringify({ version: 1, hive: S.hiveIdentity(dir), since: '2026-11-30T06:00:00.000Z', lostAt: '2026-11-30T06:00:00.000Z', threads: {}, handled: [], optIn: ['old'] }));
+  const r = await run(['--hive', dir, 'decisions', 'reset-lost', '--state', state], { now });
+  assert.equal(r.code, 0);
+  assert.match(r.out, /the lost mark is cleared; the cut-off is now 2026-12-01T00:00:00.000Z/);
+  const rec = JSON.parse(fs.readFileSync(state, 'utf8'));
+  assert.deepEqual([rec.lostAt, rec.since, rec.optIn], [undefined, '2026-12-01T00:00:00.000Z', ['old']]);
+  const again = await run(['--hive', dir, 'decisions', 'reset-lost', '--state', state], { now });
+  assert.deepEqual([again.code, again.out], [0, 'the record is not marked lost; nothing was changed\n']);
+});
+
 test('the help names the opt-in command, not a card field', () => {
   assert.doesNotMatch(C.DECISIONS_CLI_USAGE, /postToSlack/);
   assert.match(C.DECISIONS_CLI_USAGE, /opted in with post/);

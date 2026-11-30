@@ -20,6 +20,7 @@ import { readKeychainToken } from './decisionsToken';
 export const DECISIONS_CLI_USAGE = `usage: hive [--hive <dir>] decisions preview [--state <file>] [--check-token]
        hive [--hive <dir>] decisions post <card> [--state <file>]
        hive [--hive <dir>] decisions unpost <card> [--state <file>]
+       hive [--hive <dir>] decisions reset-lost [--state <file>]
 
 Prints what the decisions service's next pass would post to Slack, without
 posting, writing or reading any thread: the cut-off, how many open asks are
@@ -38,6 +39,11 @@ post <card> opts the card in: its open asks are posted whatever their age (at
 most ${POSTS_PER_PASS} a pass), by the service's next passes. unpost <card> opts it out.
 Both refuse a card id that is not on exactly one card, and need the service's
 record, which its first pass creates. Neither posts anything.
+
+reset-lost clears the mark a lost record leaves (after which no ask asked
+before the cut-off is posted, opted in or not) and starts a new cut-off now.
+Asks posted before the record was lost are not known to it, so opting their
+card in afterwards can post them again.
 
 exit status: 0 done; 1 error, or --check-token found no usable token; 2 usage
 `;
@@ -80,13 +86,14 @@ export async function runDecisionsCli(argv: string[], env: Record<string, string
   }
   const command = positional[1];
   const isPost = command === 'post' || command === 'unpost';
-  const shapeOk = command === 'preview' ? positional.length === 2 : isPost && positional.length === 3;
+  const shapeOk = command === 'preview' || command === 'reset-lost' ? positional.length === 2 : isPost && positional.length === 3;
   if (positional[0] !== 'decisions' || !shapeOk) return usage('');
   if (!hive) return usage('no hive folder: pass --hive <dir> or set HIVE_ROOT');
   if (command !== 'preview' && checkToken) return usage(`--check-token does not apply to ${command}`);
   const statePath = state ?? decisionsStatePath((deps.dataDir ?? (() => appDataDir(process.platform, env, homedir())))(), hive);
   const now = (deps.now ?? (() => new Date()))();
   if (isPost) return optIn(command === 'post', positional[2], join(hive, 'tasks.json'), statePath, io, now);
+  if (command === 'reset-lost') return resetLost(hive, statePath, io, now);
 
   let status = 0;
   try {
@@ -150,3 +157,26 @@ function optIn(on: boolean, cardId: string, ledgerPath: string, statePath: strin
   }
 }
 
+/** Clears a lost record's mark in the hive's record and starts a new cut-off at `now`. */
+function resetLost(hive: string, statePath: string, io: DecisionsCliIo, now: Date): number {
+  try {
+    let found = false;
+    let wasLost = false;
+    updateDecisionsState(statePath, hiveIdentity(hive), (rec) => {
+      if (!rec) return null;
+      found = true;
+      if (!rec.lostAt) return null;
+      wasLost = true;
+      const { lostAt: _lost, ...rest } = rec;
+      return { ...rest, since: now.toISOString() };
+    });
+    if (!found) { io.stderr(`hive: this hive has no decisions record at ${statePath}; nothing was changed\n`); return 1; }
+    io.stdout(wasLost
+      ? `the lost mark is cleared; the cut-off is now ${now.toISOString()}, and opted-in cards' older asks can be posted again\n`
+      : 'the record is not marked lost; nothing was changed\n');
+    return 0;
+  } catch (e) {
+    io.stderr(`hive: ${(e as Error).message}\n`);
+    return 1;
+  }
+}
