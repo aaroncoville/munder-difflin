@@ -1,7 +1,8 @@
 /**
  * The decisions service's own record, kept in the app's data folder (never in the hive, which agents can write).
  *
- * - `since`: when the service first ran.
+ * - `since`: when the service was first switched on. Only asks asked at or after it are posted, unless their
+ *   card opts in, so switching it on over a ledger of old open asks does not post them all.
  * - `threads`: every thread the service posted, keyed `channel:ts`, with the entry it was posted for. This, not
  *   the `slack` field on the entry (which anything that can write the ledger can write), is what says a thread
  *   is a decision thread and whose. It survives a restart and a change of channel.

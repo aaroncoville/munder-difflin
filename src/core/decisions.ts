@@ -17,7 +17,10 @@
  * record outside the hive (decisionsState.ts). Anything that can write the ledger can write the entry's field, so
  * a thread is read, and the app's own Slack listener leaves it alone, only when the record says this service
  * posted it for that entry; its replies are read only when its first message is this bot's post for that card.
-
+ *
+ * Switching the service on over a ledger of old open asks posts none of them: the record's creation time is a
+ * cut-off, and an older ask is posted only when its card sets `postToSlack: true`. However many asks are due, one
+ * pass posts at most POSTS_PER_PASS of them.
  */
 import { readFileSync } from 'node:fs';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
@@ -39,6 +42,8 @@ export interface OpenAsk {
   q: string;
   askedAt?: string;
   slack?: DecisionThread;
+  /** The card asks for its questions to be posted whenever they were asked (`postToSlack: true` on the card). */
+  optedIn?: true;
 }
 
 /** One message of a Slack thread, as conversations.replies returns it. */
@@ -69,8 +74,11 @@ export interface DecisionsOptions {
   /** The only Slack user whose replies are taken as answers. */
   userId: string;
   slack: DecisionsSlack;
-  /** The service's own record (decisionsState.ts), outside the hive. Created on the first pass. */
+  /** The service's own record (decisionsState.ts), outside the hive. Created on the first pass, which makes that
+   *  moment the cut-off: older asks are posted only when their card opts in. */
   statePath: string;
+  /** The most asks posted in one pass; the rest wait for the next. Default POSTS_PER_PASS. */
+  postsPerPass?: number;
   /** Called once for each answer written, after the write. */
   onAnswered?: (ask: OpenAsk, answer: string) => void;
   now?: () => Date;
@@ -82,9 +90,16 @@ export interface DecisionsOptions {
 export interface DecisionsPassReport {
   open: number;
   posted: number;
+  /** Open asks due to be posted that the per-pass cap left for a later pass. */
+  carried: number;
+  /** Open asks never posted: asked before the service was switched on, on a card that does not opt in. */
+  older: number;
   answered: number;
   errors: string[];
 }
+
+/** No ledger, however many asks it holds, makes one pass post more than this. */
+export const POSTS_PER_PASS = 5;
 
 type Card = Record<string, unknown>;
 type Entry = Record<string, unknown>;
@@ -114,6 +129,7 @@ export function openAsks(tasks: unknown): OpenAsk[] {
         q: entry.q as string,
         ...(typeof entry.askedAt === 'string' ? { askedAt: entry.askedAt } : {}),
         ...(threadOf(entry) ? { slack: threadOf(entry) } : {}),
+        ...(card.postToSlack === true ? { optedIn: true as const } : {}),
       });
     });
   }
@@ -142,19 +158,26 @@ function postedFor(state: DecisionsState, thread: DecisionThread, who: { cardId:
 
 /** What a pass does with the open asks, given the record. */
 export interface PostPlan {
-  /** Not posted yet: posted this pass, in this order. */
+  /** Not posted yet, due, and within the cap: posted this pass, in this order. */
   post: OpenAsk[];
+  /** Due, but over the cap: left for a later pass. */
+  carried: OpenAsk[];
+  /** Asked before `since` (or with no time) on a card that does not opt in: never posted. */
+  older: OpenAsk[];
   /** Posted already (the record says so) but the entry does not name the thread yet: the thread is written, not reposted. */
   unrecorded: Array<{ ask: OpenAsk; thread: DecisionThread }>;
 }
 
-export function planPosts(asks: OpenAsk[], state: DecisionsState): PostPlan {
-  const plan: PostPlan = { post: [], unrecorded: [] };
+export function planPosts(asks: OpenAsk[], state: DecisionsState, cap: number = POSTS_PER_PASS): PostPlan {
+  const plan: PostPlan = { post: [], carried: [], older: [], unrecorded: [] };
+  const since = Date.parse(state.since);
   for (const ask of asks) {
     if (ask.slack) continue;
     const posted = Object.values(state.threads).find((r) => postedFor(state, r, ask));
     if (posted) { plan.unrecorded.push({ ask, thread: { channel: posted.channel, ts: posted.ts } }); continue; }
-    plan.post.push(ask);
+    const asked = ask.askedAt === undefined ? NaN : Date.parse(ask.askedAt);
+    if (!ask.optedIn && !(asked >= since)) { plan.older.push(ask); continue; }
+    (plan.post.length < cap ? plan.post : plan.carried).push(ask);
   }
   return plan;
 }
@@ -362,11 +385,11 @@ export class DecisionsService {
   }
 
   /**
-   * One pass: take the first valid reply in each posted ask's thread, then post every ask not posted yet. Never
-   * throws.
+   * One pass: take the first valid reply in each posted ask's thread, then post at most `postsPerPass` asks that
+   * are due. Never throws.
    */
   async pass(): Promise<DecisionsPassReport> {
-    const report: DecisionsPassReport = { open: 0, posted: 0, answered: 0, errors: [] };
+    const report: DecisionsPassReport = { open: 0, posted: 0, carried: 0, older: 0, answered: 0, errors: [] };
     const now = this.opts.now ?? (() => new Date());
     let asks: OpenAsk[];
     try {
@@ -389,7 +412,9 @@ export class DecisionsService {
       if (!me.ok) { report.errors.push(`auth.test: ${me.error}`); return report; }
       this.botId = me.botId;
     }
-    const plan = planPosts(asks, state);
+    const plan = planPosts(asks, state, this.opts.postsPerPass ?? POSTS_PER_PASS);
+    report.carried = plan.carried.length;
+    report.older = plan.older.length;
     for (const ask of asks) {
       if (!ask.slack) continue;
       try {

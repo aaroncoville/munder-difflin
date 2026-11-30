@@ -22,7 +22,7 @@ function ledger(t, tasks) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'tasks.json');
   fs.writeFileSync(file, JSON.stringify({ tasks }, null, 2));
-  // The service's record.
+  // The service's record, switched on long ago, so the cut-off posts every ask these tests make.
   fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, threads: {}, handled: [] }));
   return file;
 }
@@ -495,7 +495,37 @@ test('the listener skips nothing the record does not hold, nor a recorded thread
   void file;
 });
 
-// ---- a record that survives restarts ----
+// ---- go-live: a cut-off, a cap, and a record that survives restarts ----
+
+test('switched on for the first time, the service posts only asks asked from then on, or opted in by their card', async (t) => {
+  const file = ledger(t, [
+    { id: 'old', title: 'Old', humanQA: [{ q: 'Old?', askedAt: '2026-11-01T00:00:00.000Z' }] },
+    { id: 'undated', title: 'Undated', humanQA: [{ q: 'When?' }] },
+    { id: 'optin', title: 'Opted in', postToSlack: true, humanQA: [{ q: 'Old but wanted?', askedAt: '2026-11-01T00:00:00.000Z' }] },
+    { id: 'new', title: 'New', humanQA: [{ q: 'New?', askedAt: '2026-11-30T12:00:00.000Z' }] },
+  ]);
+  fs.rmSync(stateOf(file));
+  const slack = fakeSlack();
+  const r = await service(file, slack).pass();
+  assert.equal(record(file).since, '2026-11-30T12:00:00.000Z', 'the first pass records when the service was switched on');
+  assert.deepEqual([r.posted, r.older, r.carried], [2, 2, 0]);
+  assert.deepEqual(slack.posts.map((p) => /\(`(\w+)`\)/.exec(p.text)[1]), ['optin', 'new']);
+  // A later restart keeps the first cut-off.
+  const later = service(file, fakeSlack(), { now: () => new Date('2026-12-05T00:00:00.000Z') });
+  await later.pass();
+  assert.equal(record(file).since, '2026-11-30T12:00:00.000Z');
+});
+
+test('one pass posts at most five asks; the rest go out on later passes', async (t) => {
+  const asks = Array.from({ length: 7 }, (_, i) => ({ id: `k${i}`, title: `K${i}`, humanQA: [{ q: `Q${i}?`, askedAt: '2026-11-30T10:00:00.000Z' }] }));
+  const file = ledger(t, asks);
+  const slack = fakeSlack();
+  const svc = service(file, slack);
+  assert.deepEqual(Object.entries(await svc.pass()).filter(([k]) => ['posted', 'carried'].includes(k)), [['posted', 5], ['carried', 2]]);
+  assert.deepEqual(Object.entries(await svc.pass()).filter(([k]) => ['posted', 'carried'].includes(k)), [['posted', 2], ['carried', 0]]);
+  assert.equal(slack.posts.length, 7);
+  assert.equal(D.POSTS_PER_PASS, 5);
+});
 
 test('a refused reply is answered once, also across a restart', async (t) => {
   const file = ledger(t, [card()]);
