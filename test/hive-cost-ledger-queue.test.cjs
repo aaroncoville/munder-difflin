@@ -225,3 +225,20 @@ test('a failure after a recovery reaches the window again', async (t) => {
   assert.ok(await until(() => seen.length === 3), `the second failure reached the window too: ${JSON.stringify(seen)}`);
   assert.match(seen[2].failing ?? '', /ELOOP|link/);
 });
+
+test('scheduled tasks paused for unrecorded cost rows reach the window with the cost rows\' status, once per change', async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-cost-paused-')));
+  const seen = [];
+  const hive = new HiveManager(() => home, (channel, payload) => { if (channel === 'hive:costLedgerStatus') seen.push(payload); });
+  hive.ensureHive();
+  t.after(async () => { hive.flushCostLedger(0); await allCommitsIdle(); fs.rmSync(home, { recursive: true, force: true }); });
+  const paused = [{ taskId: 'daily-scan', runs: ['r-1', 'r-2'] }];
+  hive.setScheduledPaused(paused);
+  assert.deepEqual(hive.costLedgerStatus(), { failing: null, seq: 1, scheduledPaused: paused });
+  assert.deepEqual(seen, [hive.costLedgerStatus()]);
+  hive.setScheduledPaused([{ taskId: 'daily-scan', runs: ['r-1', 'r-2'] }]);
+  assert.equal(seen.length, 1, 'the same pause is not sent again');
+  hive.setScheduledPaused([]);
+  assert.deepEqual(hive.costLedgerStatus(), { failing: null, seq: 2 });
+  assert.deepEqual(seen.at(-1), { failing: null, seq: 2 });
+});

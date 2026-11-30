@@ -6115,6 +6115,8 @@ function startScheduledRuns(): void {
       return openSchedulerStore({ path: coreDbPath({ hiveRoots: [root] }), hiveRoots: [root] });
     },
     runner: () => headlessStreamRunner(hive.scheduledRunSeat()),
+    // Paused tasks reach the task board on the cost rows' notice line (TasksKanban).
+    onPaused: (paused) => hive.setScheduledPaused(paused),
   });
 }
 

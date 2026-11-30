@@ -167,11 +167,11 @@ export function TasksKanban() {
   // is shown on the same notice line until they are written again; it is not the user's to close.
   // It listens before it asks, and keeps whichever status is newest by its sequence number, so an answer to the opening
   // question that is older than an event already heard never overwrites it.
-  const [costLedgerFailing, setCostLedgerFailing] = useState<{ failing: string | null; seq: number } | null>(null);
+  const [costLedgerFailing, setCostLedgerFailing] = useState<{ failing: string | null; seq: number; scheduledPaused?: Array<{ taskId: string; runs: string[] }> } | null>(null);
   useEffect(() => {
     let live = true;
     let newest = -1;
-    const take = (s: { failing: string | null; seq: number } | null | undefined): void => {
+    const take = (s: { failing: string | null; seq: number; scheduledPaused?: Array<{ taskId: string; runs: string[] }> } | null | undefined): void => {
       if (!live || !s || s.seq < newest) return;
       newest = s.seq;
       setCostLedgerFailing(s);
@@ -253,6 +253,13 @@ export function TasksKanban() {
           <span style={{ flex: 1, minWidth: 0 }}>{t('kanban.costRowsNotSaved')} <bdi dir="ltr">{costLedgerFailing.failing}</bdi></span>
         </div>
       )}
+      {/* A scheduled task paused because its runs' cost rows were not written: shown until the rows are written and
+          the task goes on by itself. */}
+      {costLedgerFailing?.scheduledPaused?.map((p) => (
+        <div key={p.taskId} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12, color: 'var(--cth-coral)', padding: '6px 10px 0' }}>
+          <span style={{ flex: 1, minWidth: 0 }}>{t('kanban.scheduledTaskPaused', { id: p.taskId, count: p.runs.length })}</span>
+        </div>
+      ))}
 
       {/* Columns */}
       <div style={{

@@ -53,6 +53,9 @@ export interface SchedulerServiceOptions {
   openStore: () => SchedulerStore;
   /** Builds the runner. Called only when the service starts. */
   runner: () => Runner;
+  /** Told after every tick which tasks are paused because their runs' cost rows could not be written, for the task
+   *  board. */
+  onPaused?: (paused: Array<{ taskId: string; runs: string[] }>) => void;
   /** Where the service reports what it did (log rows with a `kind`). */
   log: (event: Record<string, unknown>) => void;
   now?: () => number;
@@ -125,6 +128,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
     const p = (async () => {
       try {
         const r = await s.tick();
+        try { o.onPaused?.(r.paused.map((p) => ({ taskId: p.taskId, runs: p.runs }))); } catch { /* the board is told on the next tick */ }
         const row = { ran: r.ran, skipped: r.skipped.map((x) => x.reason), errors: r.errors, ahead: r.ahead.map((x) => x.reason), paused: r.paused };
         // A state that lasts (a run waiting for a limit to reset, a paused task, a clock ahead) is logged when it
         // starts and when it changes, not on every tick.
@@ -147,7 +151,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;
       scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable });
-      timer = (o.setInterval ?? setInterval)(() => { void tick(); }, o.tickMs ?? SCHEDULER_TICK_MS);
+      timer = (o.setInterval ?? setInterval)(() => tick(), o.tickMs ?? SCHEDULER_TICK_MS);
       await tick();
     } catch (e) {
       if (!stopped) o.log({ kind: 'scheduler-not-started', reason: (e as Error).message });

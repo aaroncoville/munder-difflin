@@ -1189,6 +1189,7 @@
     "dismissNotSaved": "\"{{title}}\" was not removed: {{error}}",
     "closeNotice": "close this message",
     "costRowsNotSaved": "Cost rows are not being written to cost-ledger.jsonl, so spend is not recorded until this clears:",
+    "scheduledTaskPaused": "Scheduled task {{id}} is paused: {{count}} of its runs have spent with their cost rows unwritten. It goes on by itself once they are written.",
     "moveNotSaved": "\"{{title}}\" was not moved: {{error}}",
     "slackCardNotSaved": "The Slack message \"{{title}}\" was not added to the board, so its thread will not get a reply when the work is done: {{error}}",
     "taskTitle": "TASK",

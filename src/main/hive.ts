@@ -473,7 +473,12 @@ function putBackFields(now: RegistryAgent, before: RegistryAgent, wrote: Registr
 const TASK_LEDGER_WAIT_MS = 250;
 
 /** Whether the app's cost rows are being written (HiveManager.costLedgerStatus). */
-export interface CostLedgerStatus { failing: string | null; seq: number }
+export interface CostLedgerStatus {
+  failing: string | null;
+  seq: number;
+  /** Scheduled tasks paused because their runs' cost rows could not be written (core/scheduler); absent when none. */
+  scheduledPaused?: Array<{ taskId: string; runs: string[] }>;
+}
 
 /** How long, when the app quits, writing the queued cost rows may take in all, lock waits included. */
 const COST_LEDGER_QUIT_WITHIN_MS = 1000;
@@ -4266,6 +4271,19 @@ export class HiveManager {
     },
   });
 
+  /** Scheduled tasks paused because their runs' cost rows could not be written, as the scheduler last reported. */
+  private scheduledPaused: Array<{ taskId: string; runs: string[] }> = [];
+
+  /** Takes the scheduler's paused tasks (after each tick) and tells the window when they change, on the cost rows'
+   *  status, so the task board shows them on the same notice line. */
+  setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[] }>): void {
+    const next = paused.map((p) => ({ taskId: p.taskId, runs: [...p.runs] }));
+    if (JSON.stringify(next) === JSON.stringify(this.scheduledPaused)) return;
+    this.scheduledPaused = next;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
+
   /** Why the app's cost rows are not being written, while they are not; null while they are. */
   private costLedgerFailing: string | null = null;
   /** Counts the changes of costLedgerFailing the window is told about, so it can tell an older status from a newer. */
@@ -4275,7 +4293,7 @@ export class HiveManager {
    *  change. The window is sent this ('hive:costLedgerStatus') when a failure has lasted and when the rows are
    *  written again; it keeps the status with the highest `seq` it has seen. */
   costLedgerStatus(): CostLedgerStatus {
-    return { failing: this.costLedgerFailing, seq: this.costLedgerSeq };
+    return { failing: this.costLedgerFailing, seq: this.costLedgerSeq, ...(this.scheduledPaused.length ? { scheduledPaused: this.scheduledPaused } : {}) };
   }
 
   /** For quitting: write the queued cost rows now, within `withinMs` in all (lock waits included). Rows still queued

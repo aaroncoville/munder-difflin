@@ -174,3 +174,22 @@ test('Given the scheduler stopped before its first tick, when it is stopped, the
   assert.equal(s.opened[0].db.isOpen, false);
   assert.equal(s.timers.length, 0, 'no timer was set');
 });
+
+test('Given a task paused for unrecorded cost rows, when the scheduler ticks, then its paused tasks are reported after every tick, so the board can show them', LIMIT, async (t) => {
+  const s = setup(t, {});
+  fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.putTask(taskDef(s.f), at(0, 6));
+  store.close();
+  fs.rmSync(s.f.ledger);
+  fs.mkdirSync(s.f.ledger);
+  const clock = { now: at(1, 7, 20) };
+  const reports = [];
+  const service = V.startSchedulerService({ ...s.o, now: () => clock.now, onPaused: (p) => reports.push(p.map((x) => [x.taskId, x.runs.length])) });
+  await service.ready;
+  t.after(() => service.stop(0));
+  assert.deepEqual(reports, [[]]);
+  clock.now = at(2, 7, 20);
+  await s.timers[0].fn();
+  assert.deepEqual(reports.at(-1), [['daily-scan', 2]]);
+});
