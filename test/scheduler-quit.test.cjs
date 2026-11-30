@@ -310,3 +310,43 @@ test('Given runs stopped by quit with launch markers, when the survivor sweep ru
   assert.deepEqual(await s.sweepQuitSurvivors(), []);
   assert.equal(reads, 1, 'each stopped run is looked for once, not at every start');
 });
+
+test('Given a runner that, like the shipped one, returns a not-started result when the quit refuses its launch, when it returns, then the run is recorded as stopped by quit and listed', LIMIT, async (t) => {
+  let go;
+  const gate = new Promise((r) => { go = r; });
+  let entered;
+  const inRunner = new Promise((r) => { entered = r; });
+  const { store, s } = direct(t, async (job) => {
+    entered();
+    await gate;
+    try { job.onLaunch('--settings /x/launch.json '); } catch (e) {
+      return { run: headlessRun(0, { ok: false, outcome: 'failed', exitCode: null, totalCostUsd: null, stdout: '', error: `the CLI was not started: its caller refused the launch: ${e.message}` }), done: false, doneReason: 'not started' };
+    }
+    return { run: headlessRun(), done: true, doneReason: null };
+  });
+  const tick = s.tick();
+  await inRunner;
+  const quit = s.stopForQuit({ waitMs: 2000 });
+  go();
+  const stopped = await quit;
+  await tick;
+  assert.deepEqual(stopped.map((x) => x.taskId), ['daily-scan']);
+  assert.match(store.runs()[0].failure, /stopped by quit/);
+});
+
+test('Given a runner that throws for its own reason after a quit has begun, without being refused a launch, when it throws, then the run fails with that reason, not as stopped by quit', LIMIT, async (t) => {
+  let go;
+  const gate = new Promise((r) => { go = r; });
+  let entered;
+  const inRunner = new Promise((r) => { entered = r; });
+  const { store, s } = direct(t, async () => { entered(); await gate; throw new Error('the seat could not be staged'); });
+  const tick = s.tick();
+  await inRunner;
+  const quit = s.stopForQuit({ waitMs: 2000 });
+  go();
+  const stopped = await quit;
+  await tick;
+  assert.deepEqual(stopped, []);
+  const [run] = store.runs();
+  assert.match(run.failure, /the runner failed: the seat could not be staged/);
+});

@@ -147,6 +147,8 @@ interface Flight {
   beat?: ReturnType<typeof setInterval>;
   /** Whether the quit has signalled its process group. */
   signalled: boolean;
+  /** Whether the quit refused its runner's launch (onLaunch), so no CLI of it was started. */
+  launchRefused: boolean;
   /** Whether it has been recorded as stopped by quit. */
   recorded: boolean;
 }
@@ -483,7 +485,7 @@ export class Scheduler {
       }
       if (this.quitting) return run.state;
       // In the same synchronous step as the check above, so a quit that begins from here on sees this run.
-      const flight: Flight = { runId: run.id, taskId: run.taskId, slot: run.slot, agentId: run.snapshot.agentId, lease, startedAt: this.now(), proc: null, signalled: false, recorded: false };
+      const flight: Flight = { runId: run.id, taskId: run.taskId, slot: run.slot, agentId: run.snapshot.agentId, lease, startedAt: this.now(), proc: null, signalled: false, launchRefused: false, recorded: false };
       this.flights.set(run.id, flight);
       try {
         return await this.fly(run, flight, problem);
@@ -515,13 +517,17 @@ export class Scheduler {
         },
         onLaunch: (marker) => {
           // The runner must not start its CLI when this throws (RunJob.onLaunch), so none starts once a quit has begun.
-          if (this.quitting) throw new Error('the app is quitting, so no CLI is started');
+          if (this.quitting) {
+            flight.launchRefused = true;
+            throw new Error('the app is quitting, so no CLI is started');
+          }
           this.guarded(lease, 'UPDATE scheduler_runs SET runner_marker = ? WHERE id = ?', marker, started.id);
         },
       });
       if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');
     } catch (e) {
-      if (this.quitting) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
+      // Stopped by quit only when the quit refused the launch; a runner that failed for its own reason says so.
+      if (flight.launchRefused) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?", `the runner failed: ${(e as Error).message}`, this.now(), run.id);
       return 'failed';
     } finally {
@@ -529,6 +535,8 @@ export class Scheduler {
     }
     // Only a run whose process the quit signalled is stopped by quit; one that ended for its own reason meanwhile is
     // recorded as any other, with the cost it reported.
+    // A runner that reports a refused launch as a result rather than a throw (the shipped one does) started no CLI.
+    if (flight.launchRefused && !outcome.run.ok) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
     if (flight.signalled && !outcome.run.ok) {
       return this.recordStopped(flight, `the app quit while the run's CLI was working, so its process group was stopped after ${Math.round((this.now() - flight.startedAt) / 1000)} s`);
     }
