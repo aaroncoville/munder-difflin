@@ -12,7 +12,7 @@
  */
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
 import { existsSync, rmSync, statSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Notification, type WebContents } from 'electron';
 import type { HiveManager } from './hive';
 import { gateHeavyCall, settleHeavyCall, type HeavyJobLock } from '../core/heavyJob';
@@ -22,7 +22,7 @@ import type { CircuitBreaker } from '../core/breaker';
 import { estimateCostUsd } from '../core/pricing';
 import { validateHookEvent } from '../shared/hookEvents';
 import { frameIds } from '../core/usageEvents';
-import { isProtectedWrite, refusedWrite, type RootsContext } from '../core/writeRoots';
+import { isProtectedWrite, refusedWrite, SCHEDULED_TOKEN_PREFIX, type RootsContext } from '../core/writeRoots';
 
 /** Maximum JSON payload bytes in one newline-delimited hook frame. */
 const MAX_HOOK_FRAME_BYTES = 256 * 1024;
@@ -442,7 +442,31 @@ export class HookServer {
     return cls ? `Refused by scoped write roots: this agent may not write there (${cls}). Write in your own folder, evidence/ or your working folder.` : null;
   }
 
+  /** A call from a scheduled run's CLI (its spawn token is a scheduled one, whether or not the app still holds it). It
+   *  is not the agent's interactive seat: the gates apply to it (halt, the operator's tool gate, the write check, the
+   *  heavy-job lock, where it is a holder of its own), and nothing of the seat's state is read or changed: not its
+   *  recorded session, steering, goal, mail line, notices, card events or breaker. */
+  private handleScheduled(p: HookPayload, token: string): unknown {
+    const seatId = (typeof p.hive_seat_id === 'string' && p.hive_seat_id) || p.agent_id || undefined;
+    const event = p.hook_event_name ?? 'Unknown';
+    // Named from a digest of the token, never the token itself, which is the run's credential.
+    const holder = `${seatId ?? '_unknown'}~scheduled-${createHash('sha256').update(token).digest('hex').slice(0, 8)}`;
+    if (this.heavyLock) settleHeavyCall(this.heavyLock, holder, event, p);
+    if (seatId && this.control?.shouldHalt(seatId)) return { continue: false, stopReason: 'Halted by the operator from the floor.' };
+    if (event !== 'PreToolUse') return {};
+    const deny = (reason: string): unknown => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
+    if (seatId && this.control) {
+      const d = this.control.toolDecision(seatId, p.tool_name ?? '');
+      if (d.deny) return deny(d.reason ?? 'Denied by operator.');
+    }
+    const refused = this.writeDenial(p);
+    if (refused) return deny(refused);
+    const heavy = this.heavyLock ? gateHeavyCall(this.heavyLock, holder, p) : null;
+    return heavy ? deny(heavy) : {};
+  }
+
   private handle(p: HookPayload): unknown {
+    if (typeof p.hive_spawn === 'string' && p.hive_spawn.startsWith(SCHEDULED_TOKEN_PREFIX)) return this.handleScheduled(p, p.hive_spawn);
     const agentId = p.agent_id ?? undefined;
     // The operator's controls and the write-roots dry run are keyed on the seat the app spawned. For a subagent's calls
     // the CLI's agent_id is the subagent's own id, which the app never learns. A frame with no hive_seat_id (an older
