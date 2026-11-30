@@ -41,7 +41,11 @@ function parse(raw: unknown): HiveTask[] {
   const list = (raw && typeof raw === 'object' && Array.isArray((raw as { tasks?: unknown }).tasks))
     ? (raw as { tasks: HiveTask[] }).tasks
     : [];
-  return list.filter((t) => !!t && typeof t === 'object');
+  // Each ask is stamped with its place in the card's list on disk: that place is what names it when it is
+  // answered or dismissed, since two asks may carry the same question and time.
+  return list.filter((t) => !!t && typeof t === 'object').map((t) => (Array.isArray(t.humanQA)
+    ? { ...t, humanQA: t.humanQA.map((e, index) => (e && typeof e === 'object' ? { ...e, index } : e)) }
+    : t));
 }
 
 /** Every file carried by a paste or a drop. `kind === 'file'` is the only
@@ -209,7 +213,7 @@ export function AskMeTab() {
       });
       // Only this one entry is written, so an answer given in Slack to another ask on the card, or the thread
       // this ask was posted in, is not overwritten by this view's older copy of the list.
-      const result = await window.cth.hiveSettleAsk(task.id, { q: open.q, askedAt: open.askedAt }, { answer });
+      const result = await window.cth.hiveSettleAsk(task.id, { index: open.index ?? -1, q: open.q, askedAt: open.askedAt }, { answer });
       if (!result.ok) {
         // Nothing was written, so nothing is announced; the draft and images stay in the box.
         setNotifyError(translate('askMe.answerNotSaved', {
@@ -270,7 +274,7 @@ export function AskMeTab() {
     });
     setTasks(next); // optimistic — the card disappears immediately
     try {
-      const result = await window.cth.hiveSettleAsk(task.id, { q: open.q, askedAt: open.askedAt }, { dismiss: true });
+      const result = await window.cth.hiveSettleAsk(task.id, { index: open.index ?? -1, q: open.q, askedAt: open.askedAt }, { dismiss: true });
       if (!result.ok) {
         setTasks(tasks); // restore on failure so the user can retry
         setNotifyError(translate('askMe.dismissNotSaved', { title: task.title, error: result.error ?? translate('askMe.cardChangedBeforeDismissal') }));

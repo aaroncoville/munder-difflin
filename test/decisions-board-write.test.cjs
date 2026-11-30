@@ -32,7 +32,7 @@ test('a board answer given after the ask was posted keeps the thread, so it stay
   const ask = D.openAsks(JSON.parse(fs.readFileSync(file, 'utf8')).tasks)[0];
   assert.equal(D.recordThread(file, ask, { channel: 'C1', ts: '100.1' }), true);
   // The board's copy predates the thread; it names the ask by question and time only.
-  assert.equal(hive.settleAsk('c1', { q: 'Ship it?', askedAt: T1 }, { a: 'yes', answeredAt: T2 }), 'settled');
+  assert.equal(hive.settleAsk('c1', { index: 0, q: 'Ship it?', askedAt: T1 }, { a: 'yes', answeredAt: T2 }), 'settled');
   assert.deepEqual(entries()[0], { q: 'Ship it?', askedAt: T1, slack: { channel: 'C1', ts: '100.1' }, a: 'yes', answeredAt: T2 });
   assert.equal(D.isDecisionThread(file, 'C1', '100.1'), true);
 });
@@ -42,7 +42,7 @@ test('a board answer to one ask leaves an answer given in Slack to another ask o
   const [first] = D.openAsks(JSON.parse(fs.readFileSync(file, 'utf8')).tasks);
   D.recordThread(file, first, { channel: 'C1', ts: '100.1' });
   assert.equal(D.recordAnswer(file, first, { channel: 'C1', ts: '100.1' }, 'from Slack', new Date(T2)).outcome, 'recorded');
-  assert.equal(hive.settleAsk('c1', { q: 'Second?', askedAt: T2 }, { a: 'from the board', answeredAt: T2 }), 'settled');
+  assert.equal(hive.settleAsk('c1', { index: 1, q: 'Second?', askedAt: T2 }, { a: 'from the board', answeredAt: T2 }), 'settled');
   assert.deepEqual(entries().map((e) => [e.a, e.answeredVia, e.slack?.ts]), [['from Slack', 'slack', '100.1'], ['from the board', undefined, undefined]]);
 });
 
@@ -51,16 +51,33 @@ test('a board answer to an ask answered in Slack first is refused, and the Slack
   const [ask] = D.openAsks(JSON.parse(fs.readFileSync(file, 'utf8')).tasks);
   D.recordThread(file, ask, { channel: 'C1', ts: '100.1' });
   D.recordAnswer(file, ask, { channel: 'C1', ts: '100.1' }, 'from Slack', new Date(T2));
-  assert.equal(hive.settleAsk('c1', { q: 'Ship it?', askedAt: T1 }, { a: 'from the board', answeredAt: T2 }), 'already-answered');
-  assert.equal(hive.settleAsk('c1', { q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'already-answered');
+  assert.equal(hive.settleAsk('c1', { index: 0, q: 'Ship it?', askedAt: T1 }, { a: 'from the board', answeredAt: T2 }), 'already-answered');
+  assert.equal(hive.settleAsk('c1', { index: 0, q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'already-answered');
   assert.equal(entries()[0].a, 'from Slack');
   assert.equal(entries()[0].dismissedAt, undefined);
 });
 
 test('a board dismissal changes only the dismissed entry, and an ask that is not there is reported as gone', (t) => {
   const { hive, entries } = floor(t, [{ q: 'Ship it?', askedAt: T1, slack: { channel: 'C1', ts: '100.1' }, note: 'kept' }]);
-  assert.equal(hive.settleAsk('c1', { q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'settled');
+  assert.equal(hive.settleAsk('c1', { index: 0, q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'settled');
   assert.deepEqual(entries()[0], { q: 'Ship it?', askedAt: T1, slack: { channel: 'C1', ts: '100.1' }, note: 'kept', dismissedAt: T2 });
-  assert.equal(hive.settleAsk('c1', { q: 'Another?', askedAt: T1 }, { dismissedAt: T2 }), 'gone');
-  assert.equal(hive.settleAsk('nope', { q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'gone');
+  assert.equal(hive.settleAsk('c1', { index: 0, q: 'Another?', askedAt: T1 }, { dismissedAt: T2 }), 'gone');
+  assert.equal(hive.settleAsk('nope', { index: 0, q: 'Ship it?', askedAt: T1 }, { dismissedAt: T2 }), 'gone');
+});
+
+for (const [name, askedAt] of [['dated', T1], ['undated', undefined]]) {
+  test(`two identical ${name} asks with their own threads: the answer lands on the entry the board named`, (t) => {
+    const same = { q: 'Ship it?', ...(askedAt ? { askedAt } : {}) };
+    const { hive, entries } = floor(t, [{ ...same, slack: { channel: 'C1', ts: '100.1' } }, { ...same, slack: { channel: 'C1', ts: '100.2' } }]);
+    assert.equal(hive.settleAsk('c1', { index: 1, q: 'Ship it?', askedAt }, { a: 'yes', answeredAt: T2 }), 'settled');
+    assert.deepEqual(entries().map((e) => [e.slack.ts, e.a]), [['100.1', undefined], ['100.2', 'yes']]);
+  });
+}
+
+test('a place that no longer holds the named ask is refused, and no other entry is searched', (t) => {
+  const { hive, entries } = floor(t, [{ q: 'Ship it?', askedAt: T1 }, { q: 'Ship it?', askedAt: T1 }]);
+  assert.equal(hive.settleAsk('c1', { index: 2, q: 'Ship it?', askedAt: T1 }, { a: 'yes', answeredAt: T2 }), 'gone');
+  assert.equal(hive.settleAsk('c1', { index: 1, q: 'Ship it now?', askedAt: T1 }, { a: 'yes', answeredAt: T2 }), 'gone');
+  assert.equal(hive.settleAsk('c1', { index: 1, q: 'Ship it?', askedAt: T2 }, { a: 'yes', answeredAt: T2 }), 'gone');
+  assert.deepEqual(entries().map((e) => e.a), [undefined, undefined]);
 });

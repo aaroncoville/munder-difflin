@@ -227,7 +227,7 @@ test('two processes answering the same asks at once: each ask gets exactly one a
       for (const ask of asks) if (D.recordAnswer(file, ask, ask.slack, 'slack', new Date(), { waitMs: 30000 }).outcome === 'recorded') won++;
     } else {
       for (const ask of asks.reverse()) updateTaskLedgerFile(file, (cards) => {
-        const r = D.settleAsk(cards, 'c1', { q: ask.q, askedAt: ask.askedAt }, { a: 'board', answeredAt: 'now' });
+        const r = D.settleAsk(cards, 'c1', { index: ask.index, q: ask.q, askedAt: ask.askedAt }, { a: 'board', answeredAt: 'now' });
         if (r.outcome === 'settled') won++;
         return (r.next ?? cards).map((c) => (c.id === 'tally' ? { ...c, n: c.n + 1 } : c));
       }, { waitMs: 30000 });

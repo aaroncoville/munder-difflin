@@ -3952,7 +3952,8 @@ ipcMain.handle('hive:settleAsk', async (_evt, id: unknown, ref: unknown, action:
   if (typeof id !== 'string' || !id || !ref || typeof ref !== 'object' || !action || typeof action !== 'object') {
     return { ok: false, error: 'invalid ask' };
   }
-  const { q, askedAt } = ref as { q?: unknown; askedAt?: unknown };
+  const { index, q, askedAt } = ref as { index?: unknown; q?: unknown; askedAt?: unknown };
+  if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return { ok: false, error: 'invalid ask' };
   const { answer, dismiss } = action as { answer?: unknown; dismiss?: unknown };
   if (typeof q !== 'string' || (askedAt !== undefined && typeof askedAt !== 'string')) return { ok: false, error: 'invalid ask' };
   if (!(typeof answer === 'string' && answer.trim()) && dismiss !== true) return { ok: false, error: 'invalid ask' };
@@ -3960,7 +3961,7 @@ ipcMain.handle('hive:settleAsk', async (_evt, id: unknown, ref: unknown, action:
   const now = new Date().toISOString();
   const fields = typeof answer === 'string' && answer.trim() ? { a: answer, answeredAt: now } : { dismissedAt: now };
   let outcome = 'gone' as ReturnType<typeof hive.settleAsk>;
-  const written = await taskWrites('settleAsk', () => { outcome = hive.settleAsk(id, { q, askedAt: askedAt as string | undefined }, fields); return outcome === 'settled'; });
+  const written = await taskWrites('settleAsk', () => { outcome = hive.settleAsk(id, { index, q, askedAt: askedAt as string | undefined }, fields); return outcome === 'settled'; });
   // Not written because another writer answered or dismissed the ask first, or it is gone: say which.
   return written.ok || outcome === 'settled' ? written : { ok: false, outcome };
 });

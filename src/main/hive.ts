@@ -3263,7 +3263,7 @@ export class HiveManager {
     });
   }
 
-  /** Answer or dismiss one ask on card `id`, matched by its question and time, against the latest on-disk
+  /** Answer or dismiss one ask on card `id`, named by its place, question and time, against the latest on-disk
    *  ledger. Only that entry changes, and only by `fields`: every other entry, and any field of that entry the
    *  board does not know (a Slack thread an ask was posted in), is kept. An ask answered or dismissed by
    *  another writer first is left as that writer left it. */

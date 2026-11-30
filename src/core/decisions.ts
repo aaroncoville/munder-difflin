@@ -296,26 +296,29 @@ export function recordThread(ledgerPath: string, ask: OpenAsk, thread: DecisionT
   return wrote;
 }
 
-/** Names one ask on a card the way the board knows it: its question and when it was asked. */
+/** Names one ask on a card the way the board knows it: its place in the card's list, its question and when it
+ *  was asked. Two entries may carry the same question and time, so the place is what names it. */
 export interface AskRef {
+  index: number;
   q: string;
   askedAt?: string;
 }
 
 /**
- * Answers or dismisses one ask in `cards`, for a writer holding the ledger lock: the first open entry on card
- * `cardId` with the same question and time gets `fields` spread over it, and every other entry, and every other
- * field of that one (a recorded Slack thread, say), is left as it is. Returns the new cards, or null with why
- * nothing was written: the ask is answered or dismissed already, or there is no such ask.
+ * Answers or dismisses one ask in `cards`, for a writer holding the ledger lock: the entry at `ref.index` on
+ * card `cardId`, if it still has the same question and time, gets `fields` spread over it, and every other
+ * entry, and every other field of that one (a recorded Slack thread, say), is left as it is. No other entry is
+ * looked for. Returns the new cards, or null with why nothing was written: the ask is answered or dismissed
+ * already, or that place no longer holds it.
  */
 export function settleAsk(cards: unknown[], cardId: string, ref: AskRef, fields: { a: string; answeredAt: string } | { dismissedAt: string }): { next: unknown[] | null; outcome: 'settled' | 'already-answered' | 'gone' } {
   const cardIndex = cards.findIndex((c) => isObject(c) && c.id === cardId);
   const card = cardIndex >= 0 ? (cards[cardIndex] as Card) : null;
   if (!card || !Array.isArray(card.humanQA)) return { next: null, outcome: 'gone' };
-  const same = (e: unknown): e is Entry => isObject(e) && e.q === ref.q && e.askedAt === ref.askedAt;
-  const index = card.humanQA.findIndex((e) => same(e) && !nonEmpty(e.a) && !e.dismissedAt);
-  if (index < 0) return { next: null, outcome: card.humanQA.some(same) ? 'already-answered' : 'gone' };
-  return { next: withEntry(cards, { cardIndex, card, list: card.humanQA }, index, { ...(card.humanQA[index] as Entry), ...fields }), outcome: 'settled' };
+  const entry = card.humanQA[ref.index];
+  if (!isObject(entry) || entry.q !== ref.q || entry.askedAt !== ref.askedAt) return { next: null, outcome: 'gone' };
+  if (nonEmpty(entry.a) || entry.dismissedAt) return { next: null, outcome: 'already-answered' };
+  return { next: withEntry(cards, { cardIndex, card, list: card.humanQA }, ref.index, { ...entry, ...fields }), outcome: 'settled' };
 }
 
 const askKey = (a: OpenAsk): string => `${a.cardId}#${a.index}#${a.askedAt ?? ''}`;
