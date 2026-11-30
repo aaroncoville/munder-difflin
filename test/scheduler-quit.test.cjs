@@ -276,3 +276,37 @@ test('Given a run claimed but never started, when a newer slot of its task falls
   assert.deepEqual(calls, ['2026-11-22T07:19']);
   assert.deepEqual(store.runs().map((r) => r.state), ['failed', 'done']);
 });
+
+// The survivor sweep acts on a stopped run once, only on a process holding its launch marker as whole arguments, and
+// never on the app's own process group.
+test('Given runs stopped by quit with launch markers, when the survivor sweep runs, then it signals only a process holding a marker as whole arguments, never the app\'s own group, and looks once per run', LIMIT, async (t) => {
+  const { Scheduler } = loadTs('src/core/scheduler/scheduler.ts');
+  const f = floor(t);
+  const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
+  t.after(() => store.close());
+  store.putTask(taskDef(f), at(0, 6));
+  const add = (id, marker) => store.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, attempt, failure, runner_marker) VALUES (?, 'daily-scan', ?, 1, 'failed', ?, 1, 1, 'stopped by quit: x', ?)`)
+    .run(id, `slot-${id}`, JSON.stringify(taskDef(f)), marker);
+  add('r-own', '--settings /x/launch-own.json ');
+  add('r-part', '--settings /x/launch-part.json ');
+  add('r-real', '--settings /x/launch-real.json ');
+  const APP_GROUP = 777;
+  let reads = 0;
+  const table = async () => {
+    reads++;
+    return [
+      { pid: process.pid, parentPid: 1, pgid: APP_GROUP, commandLine: 'electron app' },
+      { pid: 5001, parentPid: process.pid, pgid: APP_GROUP, commandLine: 'helper --settings /x/launch-own.json --x' },
+      { pid: 5002, parentPid: 1, pgid: 5002, commandLine: 'claude --settings /x/launch-part.json.bak -p' },
+      { pid: 5003, parentPid: 1, pgid: 5003, commandLine: 'claude --settings /x/launch-real.json --setting-sources ' },
+    ];
+  };
+  const signalled = [];
+  const s = new Scheduler({ store, hiveRoot: f.hiveRoot, runner: async () => { throw new Error('none'); }, processTable: table, kill: (pid, sig) => signalled.push([pid, sig]) });
+  const killed = await s.sweepQuitSurvivors();
+  assert.deepEqual(killed, [{ runId: 'r-real', pid: 5003 }]);
+  assert.deepEqual(signalled, [[-5003, 'SIGKILL']], 'not the app\'s own group, not a longer name');
+  assert.equal(reads, 1);
+  assert.deepEqual(await s.sweepQuitSurvivors(), []);
+  assert.equal(reads, 1, 'each stopped run is looked for once, not at every start');
+});

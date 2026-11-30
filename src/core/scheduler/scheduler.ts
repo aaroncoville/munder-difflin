@@ -179,6 +179,8 @@ export interface SchedulerOptions {
   startTime?: (pid: number, timeoutMs: number) => string | null;
   /** One read of the process table, with process groups (processGroups.ts probeProcessGroups). */
   processTable?: () => Promise<GroupProcRow[]>;
+  /** Sends a signal (process.kill); for tests. */
+  kill?: (pid: number, sig: NodeJS.Signals) => void;
   hooks?: SchedulerHooks;
 }
 
@@ -617,21 +619,26 @@ export class Scheduler {
 
   /**
    * At start: a run a quit recorded as stopped whose CLI may still be alive (its launch marker was written) is looked
-   * in the process table, and a process found holding the marker, which names that run's launch and no other, is
-   * killed. Returns what was killed.
+   * for in the process table, once, and a process holding the marker as whole arguments (it names that run's launch
+   * and no other) is killed with its group. The app's own process and process group are never signalled: the CLI was
+   * started in a group of its own. Returns what was killed.
    */
   async sweepQuitSurvivors(): Promise<Array<{ runId: string; pid: number }>> {
     const runs = this.store.runs().filter((r) => r.state === 'failed' && r.failure?.startsWith(STOPPED_BY_QUIT) && r.runnerMarker);
     if (!runs.length) return [];
     let rows: GroupProcRow[];
     try { rows = await (this.o.processTable ?? probeProcessGroups)(); } catch { return []; }
+    const ownGroup = rows.find((r) => r.pid === process.pid)?.pgid ?? null;
+    const kill = this.o.kill ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
     const killed: Array<{ runId: string; pid: number }> = [];
     for (const r of runs) {
       const marker = r.runnerMarker as string;
       for (const row of rows) {
-        if (row.pid === process.pid || !` ${row.commandLine} `.includes(` ${marker}`)) continue;
-        try { process.kill(row.pgid !== undefined && row.pgid !== null && row.pgid > 1 ? -row.pgid : row.pid, 'SIGKILL'); killed.push({ runId: r.id, pid: row.pid }); } catch { /* gone */ }
+        if (row.pid === process.pid || (ownGroup !== null && row.pgid === ownGroup) || !` ${row.commandLine} `.includes(` ${marker}`)) continue;
+        try { kill(row.pgid !== undefined && row.pgid !== null && row.pgid > 1 ? -row.pgid : row.pid, 'SIGKILL'); killed.push({ runId: r.id, pid: row.pid }); } catch { /* gone */ }
       }
+      // Looked for once: the marker is cleared whether or not a process held it.
+      this.store.db.prepare('UPDATE scheduler_runs SET runner_marker = NULL WHERE id = ?').run(r.id);
     }
     return killed;
   }
