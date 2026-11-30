@@ -139,6 +139,25 @@ export const MAX_UNRECORDED_RUNS = 2;
 /** The start of a run's failure when a quit stopped it. */
 export const STOPPED_BY_QUIT = 'stopped by quit';
 
+/** A run in flight in this scheduler (Scheduler.flights). */
+interface Flight {
+  runId: string; taskId: string; slot: string; agentId: string; lease: HeldLease; startedAt: number;
+  proc: { pid: number; pgid: number | null } | null;
+  /** The lease heartbeat while its runner works. */
+  beat?: ReturnType<typeof setInterval>;
+  /** Whether the quit has signalled its process group. */
+  signalled: boolean;
+  /** Whether it has been recorded as stopped by quit. */
+  recorded: boolean;
+}
+
+/** Signals a run's process group (its process, when it leads none), if it has reported one. */
+function signalFlight(f: Flight, sig: NodeJS.Signals): void {
+  if (!f.proc) return;
+  f.signalled = true;
+  try { process.kill(f.proc.pgid !== null && f.proc.pgid > 1 ? -f.proc.pgid : f.proc.pid, sig); } catch { /* already gone */ }
+}
+
 /** A run a quit stopped. */
 export interface StoppedRun { taskId: string; runId: string; slot: string; agentId: string; ranMs: number }
 
@@ -247,9 +266,12 @@ export class Scheduler {
   private readonly hooks: SchedulerHooks;
   /** Tasks whose turn is going on in this process. */
   private readonly inFlight = new Set<string>();
-  /** The processes this scheduler's runners have started and not yet finished with, by run id. */
-  private readonly procs = new Map<string, { pid: number; pgid: number | null; taskId: string; slot: string; agentId: string; startedAt: number }>();
-  /** Set by stopForQuit: no runner starts, and a run whose CLI it stopped is recorded as stopped by quit. */
+  /** Runs in flight in this scheduler, from the moment one is about to start its runner until the runner has returned
+   *  and the run is recorded, with the process the runner reported, if any. A quit waits on these, not on processes,
+   *  so a run whose process is not reported yet is not missed. */
+  private readonly flights = new Map<string, Flight>();
+  /** Set by stopForQuit: no runner starts and no CLI is launched, a process reported from now on is stopped at once,
+   *  and a run whose CLI the quit stopped is recorded as stopped by quit. */
   private quitting = false;
   private readonly stopped: StoppedRun[] = [];
 
@@ -318,17 +340,18 @@ export class Scheduler {
       }
       if (this.paused(def, report, problem)) return;
       let run = this.openRun(taskId);
-      if (run && run.state === 'claimed' && run.notBefore !== null) {
-        // A re-queued run that has not started gives way to a newer due slot of its task whatever its reset time, so
-        // one start never runs both; otherwise it waits for the reset.
+      if (run && run.state === 'claimed' && (run.notBefore !== null || run.attempt === 0)) {
+        // A run that has never started (re-queued after a usage limit, or claimed by a scheduler that was quitting)
+        // gives way to a newer due slot of its task whatever its reset time, so one start never runs both; a
+        // re-queued one otherwise waits for the reset.
         const due = this.dueSlot(def, createdAt, now);
-        if (!due && run.notBefore > now) {
+        if (!due && run.notBefore !== null && run.notBefore > now) {
           report.skipped.push({ taskId, reason: `task ${taskId}: run ${run.id} was stopped by a usage limit and waits for it; the limit resets at ${new Date(run.notBefore).toISOString()}, and the run starts then` });
           return;
         }
         if (due) {
           this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?",
-            `the run was re-queued after a usage limit, and the task's slot ${due.key} fell due before it started; only the latest slot runs, so this one gives way to it`, now, run.id);
+            `the run had not started when the task's slot ${due.key} fell due; only the latest slot runs, so this one gives way to it`, now, run.id);
           report.ran.push({ taskId, runId: run.id, slot: run.slot, state: 'failed' });
           run = null;
         }
@@ -457,44 +480,72 @@ export class Scheduler {
         return 'failed';
       }
       if (this.quitting) return run.state;
-      this.hooks.beforeRunnerStart?.();
-      this.guarded(lease, "UPDATE scheduler_runs SET state = 'running', attempt = attempt + 1, started_at = ?, runner_pid = NULL, runner_pgid = NULL, runner_host = NULL, runner_started = NULL, runner_marker = NULL WHERE id = ?", this.now(), run.id);
-      const beat = setInterval(() => { try { renewLease(this.store, lease, this.now()); } catch { /* the next beat tries again */ } }, this.heartbeatMs);
-      let outcome: RunnerOutcome;
+      // In the same synchronous step as the check above, so a quit that begins from here on sees this run.
+      const flight: Flight = { runId: run.id, taskId: run.taskId, slot: run.slot, agentId: run.snapshot.agentId, lease, startedAt: this.now(), proc: null, signalled: false, recorded: false };
+      this.flights.set(run.id, flight);
       try {
-        const started = run;
-        outcome = await this.o.runner({
-          runId: run.id, taskId: run.taskId, slot: run.slot, snapshot: run.snapshot, maxBudgetUsd: run.snapshot.maxBudgetUsd, attempt: run.attempt + 1,
-          onProcess: (proc) => {
-            this.procs.set(started.id, { ...proc, taskId: started.taskId, slot: started.slot, agentId: started.snapshot.agentId, startedAt: this.now() });
-            this.recordRunner(started, lease, proc, problem);
-          },
-          onLaunch: (marker) => this.guarded(lease, 'UPDATE scheduler_runs SET runner_marker = ? WHERE id = ?', marker, started.id),
-        });
-        if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');
-      } catch (e) {
-        this.procs.delete(run.id);
-        this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?", `the runner failed: ${(e as Error).message}`, this.now(), run.id);
-        return 'failed';
+        return await this.fly(run, flight, problem);
       } finally {
-        clearInterval(beat);
+        this.flights.delete(run.id);
       }
-      const proc = this.procs.get(run.id);
-      if (this.quitting && !outcome.run.ok) {
-        const ranMs = proc ? this.now() - proc.startedAt : 0;
-        this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, cost_state = 'none', cost_reason = ?, mail_state = 'none', ended_at = ? WHERE id = ?",
-          `${STOPPED_BY_QUIT}: the app quit while the run's CLI was working, so its process group was stopped after ${Math.round(ranMs / 1000)} s; the slot is not run again`,
-          'stopped by quit before the CLI reported its cost, so what it spent is unknown', this.now(), run.id);
-        this.stopped.push({ taskId: run.taskId, runId: run.id, slot: run.slot, agentId: run.snapshot.agentId, ranMs });
-        this.procs.delete(run.id);
-        return 'failed';
-      }
-      this.procs.delete(run.id);
-      this.guarded(lease, "UPDATE scheduler_runs SET state = 'ran', outcome = ? WHERE id = ?", JSON.stringify(outcome), run.id);
-      this.hooks.afterRunnerResult?.();
-      run = this.store.run(run.id) as StoredRun;
     }
     return this.finish(run, lease, problem);
+  }
+
+  /** Starts the run's runner and records what it returned; see execute. */
+  private async fly(claimed: StoredRun, flight: Flight, problem: (error: string) => void): Promise<StoredRun['state']> {
+    let run = claimed;
+    const lease = flight.lease;
+    this.hooks.beforeRunnerStart?.();
+    this.guarded(lease, "UPDATE scheduler_runs SET state = 'running', attempt = attempt + 1, started_at = ?, runner_pid = NULL, runner_pgid = NULL, runner_host = NULL, runner_started = NULL, runner_marker = NULL WHERE id = ?", this.now(), run.id);
+    const beat = setInterval(() => { try { renewLease(this.store, lease, this.now()); } catch { /* the next beat tries again */ } }, this.heartbeatMs);
+    flight.beat = beat;
+    let outcome: RunnerOutcome;
+    try {
+      const started = run;
+      outcome = await this.o.runner({
+        runId: run.id, taskId: run.taskId, slot: run.slot, snapshot: run.snapshot, maxBudgetUsd: run.snapshot.maxBudgetUsd, attempt: run.attempt + 1,
+        onProcess: (proc) => {
+          flight.proc = proc;
+          // A process reported once a quit has begun is stopped at once.
+          if (this.quitting) signalFlight(flight, 'SIGTERM');
+          this.recordRunner(started, lease, proc, problem);
+        },
+        onLaunch: (marker) => {
+          // The runner must not start its CLI when this throws (RunJob.onLaunch), so none starts once a quit has begun.
+          if (this.quitting) throw new Error('the app is quitting, so no CLI is started');
+          this.guarded(lease, 'UPDATE scheduler_runs SET runner_marker = ? WHERE id = ?', marker, started.id);
+        },
+      });
+      if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');
+    } catch (e) {
+      if (this.quitting) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');
+      this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, ended_at = ? WHERE id = ?", `the runner failed: ${(e as Error).message}`, this.now(), run.id);
+      return 'failed';
+    } finally {
+      clearInterval(beat);
+    }
+    // Only a run whose process the quit signalled is stopped by quit; one that ended for its own reason meanwhile is
+    // recorded as any other, with the cost it reported.
+    if (flight.signalled && !outcome.run.ok) {
+      return this.recordStopped(flight, `the app quit while the run's CLI was working, so its process group was stopped after ${Math.round((this.now() - flight.startedAt) / 1000)} s`);
+    }
+    if (flight.recorded) return 'failed';
+    this.guarded(lease, "UPDATE scheduler_runs SET state = 'ran', outcome = ? WHERE id = ?", JSON.stringify(outcome), run.id);
+    this.hooks.afterRunnerResult?.();
+    run = this.store.run(run.id) as StoredRun;
+    return this.finish(run, lease, problem);
+  }
+
+  /** Records a run in flight as stopped by quit, once: failed, with no cost row (its spend is unknown) and no done
+   *  mail; its slot is not run again. */
+  private recordStopped(flight: Flight, why: string): StoredRun['state'] {
+    if (flight.recorded) return 'failed';
+    flight.recorded = true;
+    this.guarded(flight.lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, cost_state = 'none', cost_reason = ?, mail_state = 'none', ended_at = ? WHERE id = ?",
+      `${STOPPED_BY_QUIT}: ${why}; the slot is not run again`, 'stopped by quit before the CLI reported its cost, so what it spent is unknown', this.now(), flight.runId);
+    this.stopped.push({ taskId: flight.taskId, runId: flight.runId, slot: flight.slot, agentId: flight.agentId, ranMs: this.now() - flight.startedAt });
+    return 'failed';
   }
 
   /** Writes a finished run's cost row and done mail, once each, and ends it done or failed. When either cannot be
@@ -543,11 +594,7 @@ export class Scheduler {
    */
   async stopForQuit(o: { termGraceMs?: number; waitMs?: number } = {}): Promise<StoppedRun[]> {
     this.quitting = true;
-    const signal = (sig: NodeJS.Signals): void => {
-      for (const p of this.procs.values()) {
-        try { process.kill(p.pgid !== null && p.pgid > 1 ? -p.pgid : p.pid, sig); } catch { /* already gone */ }
-      }
-    };
+    const signal = (sig: NodeJS.Signals): void => { for (const f of this.flights.values()) signalFlight(f, sig); };
     const until = async (done: () => boolean, ms: number): Promise<void> => {
       const end = Date.now() + ms;
       while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
@@ -555,10 +602,38 @@ export class Scheduler {
     const waitMs = o.waitMs ?? 5000;
     const start = Date.now();
     signal('SIGTERM');
-    await until(() => this.procs.size === 0, Math.min(o.termGraceMs ?? 2000, waitMs));
-    if (this.procs.size) signal('SIGKILL');
-    await until(() => this.procs.size === 0, Math.max(0, waitMs - (Date.now() - start)));
+    await until(() => this.flights.size === 0, Math.min(o.termGraceMs ?? 2000, waitMs));
+    if (this.flights.size) signal('SIGKILL');
+    await until(() => this.flights.size === 0, Math.max(0, waitMs - (Date.now() - start)));
+    // A run still in flight when the bound runs out (a runner that has not reported a process, or a group that has
+    // not ended) is recorded now, so the next start neither adopts it nor starts it again; any CLI of it that a later
+    // start still finds by its launch marker is stopped then (sweepQuitSurvivors).
+    for (const f of this.flights.values()) {
+      clearInterval(f.beat);
+      try { this.recordStopped(f, f.proc ? 'the app quit while the run\'s CLI was working, and its process group was killed' : 'the app quit before the run\'s CLI was reported started'); } catch { /* the store may be closing */ }
+    }
     return this.stopped.slice();
+  }
+
+  /**
+   * At start: a run a quit recorded as stopped whose CLI may still be alive (its launch marker was written) is looked
+   * in the process table, and a process found holding the marker, which names that run's launch and no other, is
+   * killed. Returns what was killed.
+   */
+  async sweepQuitSurvivors(): Promise<Array<{ runId: string; pid: number }>> {
+    const runs = this.store.runs().filter((r) => r.state === 'failed' && r.failure?.startsWith(STOPPED_BY_QUIT) && r.runnerMarker);
+    if (!runs.length) return [];
+    let rows: GroupProcRow[];
+    try { rows = await (this.o.processTable ?? probeProcessGroups)(); } catch { return []; }
+    const killed: Array<{ runId: string; pid: number }> = [];
+    for (const r of runs) {
+      const marker = r.runnerMarker as string;
+      for (const row of rows) {
+        if (row.pid === process.pid || !` ${row.commandLine} `.includes(` ${marker}`)) continue;
+        try { process.kill(row.pgid !== undefined && row.pgid !== null && row.pgid > 1 ? -row.pgid : row.pid, 'SIGKILL'); killed.push({ runId: r.id, pid: row.pid }); } catch { /* gone */ }
+      }
+    }
+    return killed;
   }
 
   /** Tells god, once per pause, that the task is paused: from the seat's outbox, under an id derived from the run

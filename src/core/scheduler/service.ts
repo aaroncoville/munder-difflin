@@ -151,6 +151,9 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;
       scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable });
+      const survivors = await scheduler.sweepQuitSurvivors();
+      if (survivors.length) o.log({ kind: 'scheduler-quit-survivors-stopped', runs: survivors });
+      if (stopped) return;
       timer = (o.setInterval ?? setInterval)(() => tick(), o.tickMs ?? SCHEDULER_TICK_MS);
       await tick();
     } catch (e) {
