@@ -113,7 +113,7 @@ for (const [name, extra] of [['without the runner columns', ''], ['that already 
   });
 }
 
-test('Given a version-2 core.db, when the store opens it, then it is brought to version 3 with its runs kept and each run free to start at once', (t) => {
+test('Given a version-2 core.db, when the store opens it, then it is brought to the current version with its runs kept and each run free to start at once', (t) => {
   const f = floor(t);
   const raw = new DatabaseSync(f.dbPath);
   raw.exec(V1.replace("VALUES ('scheduler', 1)", "VALUES ('scheduler', 2)")
@@ -121,8 +121,21 @@ test('Given a version-2 core.db, when the store opens it, then it is brought to 
   raw.close();
   const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
   t.after(() => store.close());
-  assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, 3);
+  assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, S.SCHEDULER_SCHEMA_VERSION);
   assert.equal(store.run('r1').notBefore, null);
   store.db.prepare('UPDATE scheduler_runs SET not_before = 5 WHERE id = ?').run('r1');
   assert.equal(store.run('r1').notBefore, 5);
+});
+
+test('Given a version-3 core.db, when the store opens it, then it is brought to version 4 with no attempt counted as lost', (t) => {
+  const f = floor(t);
+  const raw = new DatabaseSync(f.dbPath);
+  raw.exec(V1.replace("VALUES ('scheduler', 1)", "VALUES ('scheduler', 3)")
+    + ['runner_pid INTEGER', 'runner_pgid INTEGER', 'runner_host TEXT', 'runner_started TEXT', 'runner_marker TEXT', 'effects_error TEXT', 'not_before INTEGER'].map((c) => `ALTER TABLE scheduler_runs ADD COLUMN ${c};`).join(' '));
+  raw.close();
+  const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
+  t.after(() => store.close());
+  assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, 4);
+  assert.equal(store.run('r1').lostAttempts, 0);
+  assert.equal(store.run('r1').lostReason, null);
 });

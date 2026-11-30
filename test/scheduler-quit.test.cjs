@@ -24,7 +24,8 @@ function setup(t, clock) {
   const f = floor(t);
   const tasksDir = path.join(f.base, 'scheduled-tasks');
   fs.mkdirSync(tasksDir);
-  fs.writeFileSync(path.join(tasksDir, 'scan.json'), JSON.stringify(taskDef(f)));
+  // A generous limit: the tests' clock is days before the real time the files are written at.
+  fs.writeFileSync(path.join(tasksDir, 'scan.json'), JSON.stringify(taskDef(f, { timeoutMs: 60 * 86_400_000 })));
   const timers = [];
   const started = [];
   const runFilesDir = path.join(f.base, 'run-output');
@@ -94,7 +95,7 @@ test('Given a quit while the first tick\'s run is working, when the scheduler is
   const clock = { now: at(1, 7, 20) };
   const s = setup(t, clock);
   const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
-  store.putTask(taskDef(s.f), at(0, 6));
+  store.putTask(taskDef(s.f, { timeoutMs: 60 * 86_400_000 }), at(0, 6));
   store.close();
   const service = V.startSchedulerService(s.o);
   await until(() => s.started.length === 1);

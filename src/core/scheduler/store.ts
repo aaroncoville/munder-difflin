@@ -25,7 +25,7 @@ import type { ScheduledTask } from './task';
 export const CORE_DB_FILE = 'core.db';
 
 /** The schema version of the scheduler's tables this code writes. */
-export const SCHEDULER_SCHEMA_VERSION = 3;
+export const SCHEDULER_SCHEMA_VERSION = 4;
 
 /** What a core module declares about its part of core.db and of the hive. */
 export interface CoreModuleDeclaration {
@@ -104,6 +104,8 @@ const MIGRATIONS: ReadonlyArray<string | ((db: DatabaseSync) => void)> = [
   (db) => addMissingColumns(db, 'scheduler_runs', RUNNER_COLUMNS),
   // Version 3: the earliest time a run may start, for a run re-queued until a usage limit resets.
   (db) => addMissingColumns(db, 'scheduler_runs', [['not_before', 'INTEGER']]),
+  // Version 4: attempts whose spend could not be known, and why.
+  (db) => addMissingColumns(db, 'scheduler_runs', [['lost_attempts', 'INTEGER'], ['lost_reason', 'TEXT']]),
 ];
 
 /** A core.db path that may not be used, or a database that may not be opened. */
@@ -181,6 +183,9 @@ export interface StoredRun {
   effectsError: string | null;
   /** The earliest time the run may start (epoch ms): set on a run re-queued until a usage limit resets. */
   notBefore: number | null;
+  /** How many of the run's attempts spent what could not be known (no cost row), and why the last one did. */
+  lostAttempts: number;
+  lostReason: string | null;
 }
 
 /** A runner's process, recorded so that a later scheduler can tell whether it is still running. */
@@ -202,6 +207,8 @@ function toRun(r: Row): StoredRun {
     runnerMarker: (r.runner_marker as string | null) ?? null,
     effectsError: (r.effects_error as string | null) ?? null,
     notBefore: num(r.not_before),
+    lostAttempts: Number(r.lost_attempts ?? 0),
+    lostReason: (r.lost_reason as string | null) ?? null,
   };
 }
 

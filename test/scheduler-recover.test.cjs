@@ -36,7 +36,12 @@ function leftRunning(t, { stdout, pid = GONE, startedAt = at(1, 7, 20), now = at
   store.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, attempt, started_at, runner_pid, runner_pgid, runner_host)
     VALUES ('r-left', 'daily-scan', '2026-11-21T07:19', ?, 'running', ?, ?, 1, ?, ?, ?, 'h')`).run(at(1, 7, 19), JSON.stringify(def), at(1, 7, 20), startedAt, pid, pid);
   const files = headlessOutputFiles(runFilesDir, 'r-left.a1');
-  if (stdout !== undefined) { fs.writeFileSync(files.stdout, stdout); fs.writeFileSync(files.stderr, ''); }
+  if (stdout !== undefined) {
+    fs.writeFileSync(files.stdout, stdout);
+    fs.writeFileSync(files.stderr, '');
+    // The CLI printed its result a minute after it started, within any limit a test sets.
+    fs.utimesSync(files.stdout, new Date(startedAt + 60_000), new Date(startedAt + 60_000));
+  }
   if (outputWritten) { fs.writeFileSync(def.outputFile, '# scan\n'); fs.utimesSync(def.outputFile, new Date(startedAt + 60_000), new Date(startedAt + 60_000)); }
   const calls = [];
   const s = new Scheduler({ store, hiveRoot: f.hiveRoot, runFilesDir, now: () => now, processTable: async () => [],
@@ -85,40 +90,22 @@ test('Given a run whose output holds no complete result, or no output file at al
   }
 });
 
-test('Given a CLI still running at the next start past its time limit, when the scheduler starts, then it is stopped and the run fails as timed out, with no other attempt', LIMIT, async (t) => {
-  const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+test('Given the run\'s own CLI still running at the next start whose output file has passed the bound, when the scheduler starts, then it is stopped and the run fails saying so, its spend unknown', LIMIT, async (t) => {
+  const marker = '--settings /x/launch-left.json ';
+  const child = spawn('sh', ['-c', 'sleep 30', ...marker.trim().split(' ')], { detached: true, stdio: 'ignore' });
   t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
-  const x = leftRunning(t, { stdout: '', pid: child.pid, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 30 * 60_000 });
-  const r = await x.s.tick();
-  await new Promise((res) => setTimeout(res, 300));
-  assert.equal(alive(child.pid), false, 'stopped');
-  const [run] = x.store.runs();
-  assert.equal(run.state, 'failed');
-  assert.match(run.failure, /time limit.*while the app was closed/);
-  await x.s.tick();
-  assert.equal(x.calls.length, 0);
-  assert.ok(r.ran.some((e) => e.runId === 'r-left' && e.state === 'failed'));
-});
-
-test('Given a CLI still running within its time limit, when the scheduler starts, then it is left running and waited for', LIMIT, async (t) => {
-  const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
-  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
-  const x = leftRunning(t, { stdout: '', pid: child.pid, startedAt: at(1, 8, 50), now: at(1, 9), timeoutMs: 30 * 60_000 });
-  const r = await x.s.tick();
-  assert.equal(alive(child.pid), true);
-  assert.equal(x.store.runs()[0].state, 'running');
-  assert.equal(r.skipped.length, 1);
-});
-
-test('Given a CLI still running at the next start whose output file has passed the bound, when the scheduler starts, then it is stopped and the run fails saying so', LIMIT, async (t) => {
-  const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
-  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
+  await new Promise((r) => setTimeout(r, 100));
   const x = leftRunning(t, { stdout: 'x'.repeat(2000), pid: child.pid, startedAt: at(1, 8, 50), now: at(1, 9), timeoutMs: 30 * 60_000 });
-  const s = new Scheduler({ store: x.store, hiveRoot: x.f.hiveRoot, runFilesDir: path.dirname(x.files.stdout), maxOutputBytes: 1000, now: () => at(1, 9), processTable: async () => [], runner: async () => { throw new Error('no'); } });
+  const { defaultStartTime } = loadTs('src/core/fileLock.ts');
+  x.store.db.prepare('UPDATE scheduler_runs SET runner_started = ?, runner_marker = ? WHERE id = ?').run(defaultStartTime(child.pid, 2000), marker, 'r-left');
+  const signalled = [];
+  const s = new Scheduler({ store: x.store, hiveRoot: x.f.hiveRoot, runFilesDir: path.dirname(x.files.stdout), maxOutputBytes: 1000, now: () => at(1, 9), bootTime: () => 0,
+    processTable: async () => [{ pid: child.pid, parentPid: 1, pgid: child.pid, commandLine: `sh -c sleep 30 ${marker}` }], kill: (pid, sig) => signalled.push([pid, sig]),
+    runner: async () => { throw new Error('no'); } });
   await s.tick();
-  await new Promise((res) => setTimeout(res, 300));
-  assert.equal(alive(child.pid), false);
   assert.match(x.store.runs()[0].failure, /output bound/);
+  assert.equal(x.store.runs()[0].lostAttempts, 1);
+  assert.deepEqual(signalled, [[-child.pid, 'SIGKILL']], 'its own CLI is stopped');
 });
 
 test('Given a quit while a run\'s CLI is working, when the scheduler stops, then the CLI is left running, the run stays running, and the quit does not wait for it', LIMIT, async (t) => {
@@ -148,4 +135,141 @@ test('Given a quit while a run\'s CLI is working, when the scheduler stops, then
   assert.equal(alive(pids[0]), true, 'the CLI goes on');
   assert.equal(store.runs()[0].state, 'running');
   assert.equal(store.runs()[0].runner.pid, pids[0]);
+});
+
+// --- Round 2: result first, strict identity, lost attempts, limits on finished runs, unreadable results ---------------
+
+const { defaultStartTime } = loadTs('src/core/fileLock.ts');
+const { schedulerStatus } = loadTs('src/core/scheduler/scheduler.ts');
+
+/** A process in a group of its own whose command line holds `marker` as whole arguments, with its real start time. */
+function cliWithMarker(t, marker) {
+  const child = spawn('sh', ['-c', 'sleep 30', ...marker.trim().split(' ')], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
+  return child;
+}
+
+/** leftRunning, with the runner's identity stored as given, a kill spy, and the scheduler's options open to `more`. */
+function leftWith(t, opts, identity, more = {}) {
+  const x = leftRunning(t, opts);
+  x.store.db.prepare('UPDATE scheduler_runs SET runner_started = ?, runner_marker = ? WHERE id = ?').run(identity.started ?? null, identity.marker ?? null, 'r-left');
+  const signalled = [];
+  const s = new Scheduler({ store: x.store, hiveRoot: x.f.hiveRoot, runFilesDir: path.dirname(x.files.stdout), now: () => opts.now ?? at(1, 9),
+    processTable: more.processTable ?? (async () => []), startTime: more.startTime, bootTime: more.bootTime, kill: (pid, sig) => signalled.push([pid, sig]),
+    maxOutputBytes: more.maxOutputBytes,
+    runner: async (job) => { x.calls.push(job); return { run: headlessRun(), done: true, doneReason: null }; } });
+  return { ...x, s, signalled };
+}
+
+test('Given a run\'s pid taken by another program leading its own group, and a complete result in the run\'s file, when the scheduler starts, then the result is recorded once and nothing is signalled', LIMIT, async (t) => {
+  const stranger = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-stranger.pid, 'SIGKILL'); } catch { /* gone */ } });
+  const x = leftWith(t, { stdout: `${JSON.stringify(SUCCESS)}\n`, pid: stranger.pid, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 30 * 60_000 },
+    { started: 'Sat Nov 21 07:20:00 2026', marker: '--settings /x/launch-left.json ' });
+  await x.s.tick();
+  assert.deepEqual(x.signalled, [], 'the stranger is not signalled');
+  assert.equal(alive(stranger.pid), true);
+  assert.equal(x.store.runs()[0].state, 'done');
+  assert.equal(ledgerRows(x.f).filter((r) => r.run_id === 'r-left').length, 1);
+  assert.equal(x.calls.length, 0);
+});
+
+test('Given a run\'s pid taken by another program and no result, when the scheduler starts, then the run is judged ended, nothing is signalled, and its second attempt starts', LIMIT, async (t) => {
+  const stranger = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-stranger.pid, 'SIGKILL'); } catch { /* gone */ } });
+  const x = leftWith(t, { pid: stranger.pid, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 30 * 60_000 },
+    { started: 'Sat Nov 21 07:20:00 2026', marker: '--settings /x/launch-left.json ' });
+  await x.s.tick();
+  assert.deepEqual(x.signalled, []);
+  assert.equal(alive(stranger.pid), true);
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.calls[0].attempt, 2);
+});
+
+test('Given a run\'s own CLI still running, identified by pid, start time and launch marker, when the scheduler starts, then it is waited for; past its time limit it is stopped; and after a reboot since the run began it is never taken for the run\'s CLI', LIMIT, async (t) => {
+  const marker = '--settings /x/launch-left.json ';
+  const cli = cliWithMarker(t, marker);
+  await new Promise((r) => setTimeout(r, 100));
+  const started = defaultStartTime(cli.pid, 2000);
+  const table = async () => [{ pid: cli.pid, parentPid: 1, pgid: cli.pid, commandLine: `sh -c sleep 30 ${marker}` }];
+  const within = leftWith(t, { pid: cli.pid, startedAt: at(1, 8, 50), now: at(1, 9), timeoutMs: 30 * 60_000 }, { started, marker }, { processTable: table, bootTime: () => 0 });
+  const r = await within.s.tick();
+  assert.equal(r.skipped.length, 1, 'waited for');
+  assert.deepEqual(within.signalled, []);
+  const over = leftWith(t, { pid: cli.pid, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 30 * 60_000 }, { started, marker }, { processTable: table, bootTime: () => 0 });
+  await over.s.tick();
+  assert.deepEqual(over.signalled, [[-cli.pid, 'SIGKILL']], 'its own group is stopped');
+  assert.match(over.store.runs()[0].failure, /time limit/);
+  const rebooted = leftWith(t, { pid: cli.pid, startedAt: at(1, 8, 50), now: at(1, 9), timeoutMs: 30 * 60_000 }, { started, marker }, { processTable: table, bootTime: () => Date.now() + 60_000 });
+  await rebooted.s.tick();
+  assert.deepEqual(rebooted.signalled, [], 'after a reboot it is not the run\'s CLI');
+  assert.equal(rebooted.calls.length, 1, 'the run is judged ended');
+  const noMarker = leftWith(t, { pid: cli.pid, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 30 * 60_000 }, { started, marker: '--settings /x/launch-other.json ' }, { processTable: table, bootTime: () => 0 });
+  await noMarker.s.tick();
+  assert.deepEqual(noMarker.signalled, [], 'a command line without this run\'s marker is not its CLI');
+  const otherStart = leftWith(t, { pid: cli.pid, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 30 * 60_000 }, { started: 'ps:Sat Nov 21 07:20:00 2026', marker }, { processTable: table, bootTime: () => 0 });
+  await otherStart.s.tick();
+  assert.deepEqual(otherStart.signalled, [], 'a process with another start time is not its CLI, whatever its command line says');
+});
+
+test('Given a CLI that died while the app was closed, with no result, when the scheduler starts, then the attempt is recorded as ended unrecorded, god is told once, it counts toward the pause, and the second attempt runs', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: '' }, { started: 'x', marker: '--settings /x/launch-left.json ' });
+  await x.s.tick();
+  assert.equal(x.calls.length, 1, 'attempt 2');
+  const [run] = x.store.runs();
+  assert.equal(run.lostAttempts, 1);
+  assert.match(run.lostReason, /ended while the app was closed.*spend is unknown/);
+  const told = mail(x.f).filter((m) => /spend unknown/i.test(m.subject));
+  assert.equal(told.length, 1);
+  await x.s.tick();
+  assert.equal(mail(x.f).filter((m) => /spend unknown/i.test(m.subject)).length, 1, 'once');
+  assert.deepEqual(schedulerStatus(x.store, { now: at(1, 9) }).lostSpend.map((l) => [l.taskId, l.runId]), [['daily-scan', 'r-left']]);
+});
+
+test('Given two attempts lost while the app was closed, when the task\'s next slot is due, then the task is paused', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: '' }, { started: 'x', marker: '--settings /x/launch-left.json ' });
+  x.store.db.prepare('UPDATE scheduler_runs SET lost_attempts = 1 WHERE id = ?').run('r-left');
+  const r = await x.s.tick();
+  assert.equal(x.store.runs()[0].lostAttempts, 2);
+  assert.equal(r.paused.length, 1);
+  assert.equal(x.calls.length, 0, 'no further attempt while paused');
+});
+
+test('Given a complete result that finished past the run\'s time limit, when it is recovered, then the run fails as past its limit, its cost is recorded from the result, and no done mail is sent', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: `${JSON.stringify(SUCCESS)}\n`, startedAt: at(1, 7, 20), now: at(1, 9), timeoutMs: 60_000 }, { started: 'x', marker: 'm ' });
+  fs.utimesSync(x.files.stdout, new Date(at(1, 8, 50)), new Date(at(1, 8, 50)));
+  await x.s.tick();
+  const [run] = x.store.runs();
+  assert.equal(run.state, 'failed');
+  assert.match(run.failure, /went past its time limit while the app was closed/);
+  assert.deepEqual(ledgerRows(x.f).filter((r) => r.run_id === 'r-left').map((r) => r.usd), [0.03], 'the spend is real and known');
+  assert.equal(mail(x.f).filter((m) => m.act === 'done').length, 0);
+  assert.equal(x.calls.length, 0);
+});
+
+test('Given a result file past the output bound, when it is recovered, then the run fails with its cost recorded when the result line can be read, and with its spend unknown and counted when it cannot', LIMIT, async (t) => {
+  const tail = leftWith(t, { stdout: `${'x'.repeat(3000)}\n${JSON.stringify(SUCCESS)}\n` }, { started: 'x', marker: 'm ' }, { maxOutputBytes: 1000 });
+  await tail.s.tick();
+  assert.match(tail.store.runs()[0].failure, /output bound/);
+  assert.equal(ledgerRows(tail.f).filter((r) => r.run_id === 'r-left').length, 1, 'cost from the result line');
+  const none = leftWith(t, { stdout: 'x'.repeat(3000) }, { started: 'x', marker: 'm ' }, { maxOutputBytes: 1000 });
+  await none.s.tick();
+  const [run] = none.store.runs();
+  assert.match(run.failure, /output bound/);
+  assert.equal(run.lostAttempts, 1, 'spend unknown, counted');
+  assert.equal(none.calls.length, 0);
+});
+
+test('Given a complete result the scheduler cannot read, when the run is recovered, then its files are kept, the run fails as unreadable with its spend unknown and counted, and no second attempt starts', LIMIT, async (t) => {
+  const x = leftWith(t, { stdout: `${JSON.stringify(SUCCESS)}\n` }, { started: 'x', marker: 'm ' });
+  fs.chmodSync(x.files.stdout, 0o000);
+  t.after(() => { try { fs.chmodSync(x.files.stdout, 0o600); } catch { /* gone */ } });
+  await x.s.tick();
+  assert.equal(x.calls.length, 0, 'no attempt 2');
+  const [run] = x.store.runs();
+  assert.equal(run.state, 'failed');
+  assert.match(run.failure, /result.*could not be read/);
+  assert.equal(run.lostAttempts, 1);
+  assert.ok(fs.existsSync(x.files.stdout), 'the evidence is kept');
+  assert.deepEqual(schedulerStatus(x.store, { now: at(1, 9) }).lostSpend.map((l) => l.runId), ['r-left']);
 });
