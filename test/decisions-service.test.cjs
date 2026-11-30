@@ -317,7 +317,10 @@ test('a thread the record does not hold is not read, not posted again, and repor
   assert.deepEqual([first.answered, first.errors.length], [0, 1]);
   assert.deepEqual((await svc.pass()).errors, [], 'reported once');
   assert.equal(read(file)[0].humanQA[0].a, undefined);
-  assert.deepEqual([ws.posts.length, ws.answers.length, ws.fetched], [0, 0, 0], 'not posted again, and the thread is not read');
+  assert.equal(ws.posts.length, 0, 'not posted again');
+  // Its first message is this bot's post for the card, so the thread is told, once, that replies are not read.
+  assert.deepEqual(ws.answers.map((a) => a.text), ['Replies here are no longer read; answer on the board.']);
+  assert.equal(ws.fetched, 1, 'read once, for its first message only');
 });
 
 test('a thread whose first message is not this bot\'s post for this card is not read', async (t) => {
@@ -812,3 +815,44 @@ test('after the app moves its home, a posted ask is still the service\'s: skippe
   assert.equal(read(file)[0].humanQA[0].a, '1. SQLite');
 });
 
+test('a record copied by hand next to a moved hive is still ignored, and the ask is not silently lost', async (t) => {
+  const base = tmp(t, 'md-decisions-move-');
+  const data = tmp(t, 'md-decisions-data-');
+  const oldHive = path.join(base, 'home1', 'hive');
+  postedHive(oldHive, data);
+  const newHive = path.join(base, 'home2', 'hive');
+  fs.cpSync(oldHive, newHive, { recursive: true });
+  fs.copyFileSync(S.decisionsStatePath(data, oldHive), S.decisionsStatePath(data, newHive));
+  const file = path.join(newHive, 'tasks.json');
+  const ws = workspaceWith50();
+  const svc = service(file, ws, { statePath: S.decisionsStatePath(data, newHive) });
+  assert.equal(svc.skipsThread(CH, '50.1'), false);
+  const r = await svc.pass();
+  assert.deepEqual([r.answered, r.unread], [0, 1]);
+  assert.equal(read(file)[0].humanQA[0].a, undefined);
+  assert.match(r.errors.join('\n'), /1 ask posted to Slack is no longer read there; answer it on the board \(c1\)/);
+  assert.deepEqual(ws.answers.map((a) => a.text), ['Replies here are no longer read; answer on the board.']);
+  await svc.pass();
+  await service(file, ws, { statePath: S.decisionsStatePath(data, newHive) }).pass();
+  assert.equal(ws.answers.length, 1, 'each thread is told once, across restarts too');
+});
+
+test('a thread named by a hand-written field is counted but never posted to', async (t) => {
+  const { ws, svc } = await recorded(t, { channel: CH, ts: '50.1' }, { user: 'U0SOMEONE', text: 'chatter' }, { inRecord: false });
+  const r = await svc.pass();
+  assert.equal(r.unread, 1);
+  assert.equal(ws.answers.length, 0);
+  assert.equal(ws.fetched, 1);
+  await svc.pass();
+  assert.equal(ws.fetched, 1, 'not read again');
+});
+
+test('the count is said again when it changes', async (t) => {
+  const { file, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS, { inRecord: false });
+  assert.equal((await svc.pass()).errors.length, 1);
+  assert.equal((await svc.pass()).errors.length, 0);
+  const tasks = read(file);
+  tasks.push({ id: 'c2', title: 'Two', humanQA: [{ q: 'Two?', askedAt: 'y', slack: { channel: CH, ts: '60.1' } }] });
+  fs.writeFileSync(file, JSON.stringify({ tasks }));
+  assert.match((await svc.pass()).errors.join('\n'), /^2 asks posted to Slack are no longer read there/);
+});

@@ -95,6 +95,8 @@ export interface DecisionsPassReport {
   /** Open asks never posted: asked before the service was switched on, on a card that does not opt in. */
   older: number;
   answered: number;
+  /** Open asks whose entry names a Slack thread this hive's record does not vouch for: their replies are not read. */
+  unread: number;
   errors: string[];
 }
 
@@ -454,6 +456,7 @@ export class DecisionsService {
   private botId: string | null = null;
   private state: DecisionsState | null = null;
   private reportedCardField = false;
+  private reportedUnread = 0;
 
   constructor(private readonly opts: DecisionsOptions) {}
 
@@ -477,7 +480,7 @@ export class DecisionsService {
    * are due. Never throws.
    */
   async pass(): Promise<DecisionsPassReport> {
-    const report: DecisionsPassReport = { open: 0, posted: 0, carried: 0, older: 0, answered: 0, errors: [] };
+    const report: DecisionsPassReport = { open: 0, posted: 0, carried: 0, older: 0, answered: 0, unread: 0, errors: [] };
     const now = this.opts.now ?? (() => new Date());
     let asks: OpenAsk[];
     let duplicates: Set<string>;
@@ -523,15 +526,17 @@ export class DecisionsService {
     const plan = planPosts(asks, state, this.opts.postsPerPass ?? POSTS_PER_PASS);
     report.carried = plan.carried.length;
     report.older = plan.older.length;
+    const unread: Array<OpenAsk & { slack: DecisionThread }> = [];
     for (const ask of asks) {
       if (!ask.slack) continue;
       try {
-        if (!postedFor(state, ask.slack, ask)) { this.distrust(ask, 'this service did not post that thread for this ask', report); continue; }
+        if (!postedFor(state, ask.slack, ask)) { unread.push(ask as OpenAsk & { slack: DecisionThread }); continue; }
         if (await this.takeReply(ask as OpenAsk & { slack: DecisionThread }, now(), report)) report.answered++;
       } catch (e) {
         report.errors.push(`${ask.cardId}: ${(e as Error).message}`);
       }
     }
+    if (unread.length) await this.sayUnread(unread, report);
     for (const { ask, thread } of plan.unrecorded) {
       try { recordThread(this.opts.ledgerPath, ask, thread, this.opts.ledger); } catch (e) { report.errors.push(`${ask.cardId}: ${(e as Error).message}`); }
     }
@@ -582,6 +587,36 @@ export class DecisionsService {
       return !!named && named.channel === channel && named.ts === threadTs;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Asks whose entry names a Slack thread this hive's record does not vouch for (the record was lost, or belongs
+   * to another hive, or the field was written by hand) are never read from Slack. Nothing about that is silent: the
+   * pass says how many there are whenever the number changes, and each such thread is told once, in the thread,
+   * that its replies are no longer read; but only a thread whose first message is this bot's post for that card,
+   * so a thread named by a hand-written field is never posted to.
+   */
+  private async sayUnread(unread: Array<OpenAsk & { slack: DecisionThread }>, report: DecisionsPassReport): Promise<void> {
+    report.unread = unread.length;
+    if (unread.length !== this.reportedUnread) {
+      this.reportedUnread = unread.length;
+      report.errors.push(`${unread.length} ask${unread.length === 1 ? '' : 's'} posted to Slack ${unread.length === 1 ? 'is' : 'are'} no longer read there; answer ${unread.length === 1 ? 'it' : 'them'} on the board (${unread.map((a) => a.cardId).join(', ')})`);
+      this.log({ event: 'unread-threads', count: unread.length, cards: unread.map((a) => a.cardId) });
+    }
+    for (const ask of unread) {
+      const key = `${ask.slack.channel}:${ask.slack.ts}`;
+      if (this.state?.noticed?.includes(key)) continue;
+      try {
+        const r = await this.opts.slack.replies(ask.slack.channel, ask.slack.ts);
+        if (!r.ok) continue;
+        const root = r.messages.find((m) => m.ts === ask.slack.ts);
+        const ours = !!root && root.bot_id === this.botId && (root.text ?? '').includes(cardTag(ask.cardId));
+        this.change((st) => { st.noticed = [...(st.noticed ?? []), key]; });
+        if (ours) await this.opts.slack.reply(ask.slack.channel, ask.slack.ts, 'Replies here are no longer read; answer on the board.');
+      } catch (e) {
+        report.errors.push(`${ask.cardId}: ${(e as Error).message}`);
+      }
     }
   }
 

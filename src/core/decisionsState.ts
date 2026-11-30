@@ -68,6 +68,8 @@ export interface DecisionsState {
   threads: Record<string, PostedThread>;
   handled: string[];
   optIn?: string[];
+  /** Threads (`channel:ts`) already told that their replies are no longer read. */
+  noticed?: string[];
   lostAt?: string;
 }
 
@@ -86,6 +88,7 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 function valid(v: unknown): v is DecisionsState {
   if (!isObject(v) || v.version !== 1 || !isObject(v.hive) || typeof v.hive.path !== 'string' || typeof v.hive.dev !== 'string' || typeof v.hive.ino !== 'string') return false;
   if (typeof v.since !== 'string' || Number.isNaN(Date.parse(v.since))) return false;
+  if (v.noticed !== undefined && (!Array.isArray(v.noticed) || !v.noticed.every((c) => typeof c === 'string'))) return false;
   if (v.optIn !== undefined && (!Array.isArray(v.optIn) || !v.optIn.every((c) => typeof c === 'string'))) return false;
   if (v.lostAt !== undefined && (typeof v.lostAt !== 'string' || Number.isNaN(Date.parse(v.lostAt)))) return false;
   if (!isObject(v.threads) || !Array.isArray(v.handled) || !v.handled.every((h) => typeof h === 'string')) return false;
