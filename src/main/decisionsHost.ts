@@ -30,6 +30,8 @@ export interface DecisionsHostDeps {
   settings: () => DecisionsSettings;
   /** `<hive>/tasks.json`, or null with no hive. */
   ledgerPath: () => string | null;
+  /** The service's own record (decisionsState.ts), in the app's data folder. */
+  statePath: () => string;
   readToken?: () => Promise<string | null>;
   makeSlack: (token: string) => DecisionsSlack;
   onAnswered?: (ask: OpenAsk, answer: string) => void;
@@ -57,7 +59,7 @@ export class DecisionsHost {
     const token = await (this.deps.readToken ?? (() => readKeychainToken()))();
     if (!token) return this.say('no-token');
     this.service = new DecisionsService({
-      ledgerPath, channel, userId, slack: this.deps.makeSlack(token), onAnswered: this.deps.onAnswered, log: this.deps.log,
+      ledgerPath, channel, userId, statePath: this.deps.statePath(), slack: this.deps.makeSlack(token), onAnswered: this.deps.onAnswered, log: this.deps.log,
       ledger: { waitMs: DECISIONS_LEDGER_WAIT_MS },
     });
     this.timer = setInterval(() => { void this.tick(); }, this.deps.intervalMs ?? DECISIONS_INTERVAL_MS);

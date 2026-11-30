@@ -22,8 +22,13 @@ function ledger(t, tasks) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'tasks.json');
   fs.writeFileSync(file, JSON.stringify({ tasks }, null, 2));
+  // The service's record.
+  fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, threads: {}, handled: [] }));
   return file;
 }
+const OLD = '2000-01-01T00:00:00.000Z';
+const stateOf = (file) => path.join(path.dirname(file), 'decisions-state.json');
+const record = (file) => JSON.parse(fs.readFileSync(stateOf(file), 'utf8'));
 const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).tasks;
 const card = (extra = {}) => ({ id: 'c1', title: 'Cache store', status: 'blocked', owner: 'kept', humanQA: [{ q: Q, askedAt: '2026-11-30T10:00:00.000Z' }], ...extra });
 
@@ -48,7 +53,7 @@ function fakeSlack() {
   return s;
 }
 
-const service = (file, slack, extra = {}) => new D.DecisionsService({ ledgerPath: file, channel: CH, userId: AARON, slack, now: () => new Date('2026-11-30T12:00:00.000Z'), ...extra });
+const service = (file, slack, extra = {}) => new D.DecisionsService({ ledgerPath: file, statePath: stateOf(file), channel: CH, userId: AARON, slack, now: () => new Date('2026-11-30T12:00:00.000Z'), ...extra });
 
 test('only unanswered, undismissed questions are open', () => {
   const asks = D.openAsks([
@@ -60,7 +65,7 @@ test('only unanswered, undismissed questions are open', () => {
 });
 
 test('each open ask is posted once, saying how to answer it, and its thread is recorded on the entry', async (t) => {
-  const file = ledger(t, [card(), { id: 'c2', title: 'Other', humanQA: [{ q: 'Pick one:\n- red\n- blue', askedAt: 'x' }] }]);
+  const file = ledger(t, [card(), { id: 'c2', title: 'Other', humanQA: [{ q: 'Pick one:\n- red\n- blue', askedAt: '2026-11-30T11:00:00.000Z' }] }]);
   const slack = fakeSlack();
   const svc = service(file, slack);
   const r = await svc.pass();
@@ -286,26 +291,31 @@ test('the Slack Web API client sends the bot token and the thread, and a call th
   assert.deepEqual(await D.slackWebApi('x', 50, fakeRequest({ ok: false, error: 'invalid_auth' })).post(CH, 'hi'), { ok: false, error: 'invalid_auth' });
 });
 
-// ---- a recorded thread is used only when this service could have written it ----
+// ---- a recorded thread is used only when the service's own record says it posted it for that entry ----
 
-/** A ledger whose one open ask already names `slack`, and a workspace holding that thread with `root` first. */
-async function recorded(t, slack, root, extraCards = []) {
+/** A ledger whose one open ask already names `slack`, a workspace holding that thread with `root` first, and
+ *  (unless `inRecord` is false) the service's record saying it posted that thread for that ask. */
+async function recorded(t, slack, root, { extraCards = [], inRecord = true } = {}) {
   const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: 'x', slack }] }), ...extraCards]);
+  if (inRecord) {
+    fs.writeFileSync(stateOf(file), JSON.stringify({ version: 1, since: OLD, handled: [],
+      threads: { [`${slack.channel}:${slack.ts}`]: { cardId: 'c1', index: 0, q: Q, askedAt: 'x', ...slack } } }));
+  }
   const ws = fakeSlack();
   ws.threads.set(slack.ts, [{ ts: slack.ts, ...root }]);
   ws.say(slack.ts, AARON, '1');
   const svc = service(file, ws);
   return { file, ws, svc };
 }
+const OURS = { bot_id: 'B1', text: '*Decision needed* on Cache store (`c1`)' };
 
-test('a thread in another channel is not read, and is reported once', async (t) => {
-  const { file, ws, svc } = await recorded(t, { channel: 'C0ELSEWHERE', ts: '50.1' }, { bot_id: 'B1', text: '(`c1`)' });
+test('a thread the record does not hold is not read, not posted again, and reported once', async (t) => {
+  const { file, ws, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS, { inRecord: false });
   const first = await svc.pass();
-  assert.equal(first.answered, 0);
-  assert.equal(first.errors.length, 1);
+  assert.deepEqual([first.answered, first.errors.length], [0, 1]);
   assert.deepEqual((await svc.pass()).errors, [], 'reported once');
   assert.equal(read(file)[0].humanQA[0].a, undefined);
-  assert.deepEqual([ws.posts.length, ws.answers.length], [0, 0], 'not posted again, and nothing said in that thread');
+  assert.deepEqual([ws.posts.length, ws.answers.length, ws.fetched], [0, 0, 0], 'not posted again, and the thread is not read');
 });
 
 test('a thread whose first message is not this bot\'s post for this card is not read', async (t) => {
@@ -318,32 +328,34 @@ test('a thread whose first message is not this bot\'s post for this card is not 
   }
 });
 
-test('a thread named by two entries is read for neither', async (t) => {
-  const twin = { id: 'c2', title: 'Twin', humanQA: [{ q: 'Delete it?\n\n1. Yes, delete\n2. No', askedAt: 'y', slack: { channel: CH, ts: '50.1' } }] };
-  const { file, ws, svc } = await recorded(t, { channel: CH, ts: '50.1' }, { bot_id: 'B1', text: '(`c1`) (`c2`)' }, [twin]);
-  assert.equal((await svc.pass()).answered, 0);
-  assert.equal(ws.fetched, 0, 'the thread is not even read');
-  assert.deepEqual(read(file).map((c) => c.humanQA[0].a), [undefined, undefined]);
-});
-
 test('a thread this service posted is read', async (t) => {
-  const { file, svc } = await recorded(t, { channel: CH, ts: '50.1' }, { bot_id: 'B1', text: '*Decision needed* on Cache store (`c1`)' });
+  const { file, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS);
   assert.equal((await svc.pass()).answered, 1);
   assert.equal(read(file)[0].humanQA[0].a, '1. SQLite');
 });
 
-test('an answer is not written when, under the lock, the entry names another thread or shares it', (t) => {
-  const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: 'x', slack: { channel: CH, ts: '50.1' } }] }), { id: 'c2', humanQA: [{ q: 'z', a: 'done', slack: { channel: CH, ts: '50.1' } }] }]);
+test('another entry naming a live ask\'s thread neither stops that ask being read nor gets its answer', async (t) => {
+  const planted = { id: 'c2', title: 'Planted', humanQA: [{ q: 'Delete it?\n\n1. Yes, delete\n2. No', askedAt: 'y', slack: { channel: CH, ts: '50.1' } }] };
+  const { file, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS, { extraCards: [planted] });
+  const r = await svc.pass();
+  assert.equal(r.answered, 1);
+  assert.deepEqual(read(file).map((c) => c.humanQA[0].a), ['1. SQLite', undefined]);
+  assert.equal(r.errors.length, 1, 'the planted entry is reported');
+});
+
+test('a thread posted in the channel used before a channel change is still read', async (t) => {
+  const { file, svc } = await recorded(t, { channel: 'C0BEFORE', ts: '50.1' }, OURS);
+  assert.equal((await svc.pass()).answered, 1);
+  assert.equal(read(file)[0].humanQA[0].a, '1. SQLite');
+});
+
+test('an answer is not written when, under the lock, the entry names another thread', (t) => {
+  const file = ledger(t, [card({ humanQA: [{ q: Q, askedAt: 'x', slack: { channel: CH, ts: '70.1' } }] }), { id: 'c2', humanQA: [{ q: 'z', a: 'done', slack: { channel: CH, ts: '50.1' } }] }]);
   const ask = D.openAsks(read(file))[0];
   assert.equal(D.recordAnswer(file, ask, { channel: CH, ts: '50.1' }, 'y', new Date()).outcome, 'other-thread');
-  assert.equal(D.recordAnswer(file, ask, { channel: CH, ts: '60.1' }, 'y', new Date()).outcome, 'other-thread');
-  // The entry now names its own thread, and the thread the reply came from is another entry's alone.
-  const tasks = read(file);
-  tasks[0].humanQA[0].slack = { channel: CH, ts: '70.1' };
-  tasks[1].humanQA[0].slack = { channel: CH, ts: '60.1' };
-  fs.writeFileSync(file, JSON.stringify({ tasks }));
-  assert.equal(D.recordAnswer(file, ask, { channel: CH, ts: '60.1' }, 'y', new Date()).outcome, 'other-thread');
+  assert.equal(D.recordAnswer(file, ask, { channel: 'C0OTHER', ts: '70.1' }, 'y', new Date()).outcome, 'other-thread');
   assert.equal(read(file)[0].humanQA[0].a, undefined);
+  assert.equal(D.recordAnswer(file, ask, { channel: CH, ts: '70.1' }, 'y', new Date()).outcome, 'recorded');
 });
 
 // ---- a number means the option printed with it ----
@@ -449,36 +461,70 @@ test('a token that cannot say which bot it is stops the pass before anything is 
   assert.equal(slack.posts.length, 0);
 });
 
-// ---- the app's Slack listener leaves alone only threads this service has verified ----
+// ---- the app's Slack listener leaves alone only threads the record holds ----
 
-test('the listener skips a thread only once the service has verified it, and only while the ledger names it on that card alone', async (t) => {
+test('the listener skips a thread the service posted, from the post on, answered or not, and after a restart', async (t) => {
   const file = ledger(t, [card()]);
   const slack = fakeSlack();
   const svc = service(file, slack);
   await svc.pass();
   const ts = slack.posts[0].ts;
-  assert.equal(svc.skipsThread(CH, ts), false, 'recorded, but not yet checked against Slack');
-  await svc.pass();
   assert.equal(svc.skipsThread(CH, ts), true);
+  slack.say(ts, AARON, '1');
+  await svc.pass();
+  assert.equal(read(file)[0].humanQA[0].a, '1. SQLite');
+  assert.equal(svc.skipsThread(CH, ts), true, 'answered');
+  assert.equal(service(file, fakeSlack()).skipsThread(CH, ts), true, 'a new service, before any pass');
   assert.equal(svc.skipsThread('C0OTHER', ts), false);
-  // A second entry names the same thread: the rule no longer holds.
-  const tasks = read(file);
-  tasks.push({ id: 'c2', humanQA: [{ q: 'planted', slack: { channel: CH, ts } }] });
-  fs.writeFileSync(file, JSON.stringify({ tasks }));
-  assert.equal(svc.skipsThread(CH, ts), false);
-  // Moved to another card: not the card it was verified for.
-  fs.writeFileSync(file, JSON.stringify({ tasks: [{ ...tasks[0], humanQA: [{ q: 'x' }] }, tasks[1]] }));
-  assert.equal(svc.skipsThread(CH, ts), false);
+  assert.equal(svc.skipsThread(CH, '1.1'), false);
 });
 
-test('a thread planted in the ledger that fails the rule suppresses nothing', async (t) => {
-  for (const root of [{ user: 'U0SOMEONE', text: '(`c1`)' }, { bot_id: 'B1', text: '*Decision needed* on Other (`c9`)' }]) {
-    const { svc } = await recorded(t, { channel: CH, ts: '50.1' }, root);
-    await svc.pass();
-    assert.equal(svc.skipsThread(CH, '50.1'), false, JSON.stringify(root));
-  }
-  const { svc } = await recorded(t, { channel: CH, ts: '50.1' }, { bot_id: 'B1', text: '*Decision needed* on Cache store (`c1`)' });
-  assert.equal(svc.skipsThread(CH, '50.1'), false, 'nothing is skipped before the service has checked it');
+test('the listener skips nothing the record does not hold, nor a recorded thread its entry no longer names', async (t) => {
+  const { file, svc } = await recorded(t, { channel: CH, ts: '50.1' }, OURS, { inRecord: false });
   await svc.pass();
-  assert.equal(svc.skipsThread(CH, '50.1'), true);
+  assert.equal(svc.skipsThread(CH, '50.1'), false, 'planted in the ledger only');
+  const r = await recorded(t, { channel: CH, ts: '50.1' }, OURS);
+  assert.equal(r.svc.skipsThread(CH, '50.1'), true);
+  const tasks = read(r.file);
+  tasks[0].humanQA[0].slack = { channel: CH, ts: '60.1' };
+  fs.writeFileSync(r.file, JSON.stringify({ tasks }));
+  assert.equal(r.svc.skipsThread(CH, '50.1'), false, 'the entry names another thread now');
+  tasks[0].humanQA = [{ q: 'replaced', slack: { channel: CH, ts: '50.1' } }];
+  fs.writeFileSync(r.file, JSON.stringify({ tasks }));
+  assert.equal(r.svc.skipsThread(CH, '50.1'), false, 'another question now sits in that place');
+  void file;
+});
+
+// ---- a record that survives restarts ----
+
+test('a refused reply is answered once, also across a restart', async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  await service(file, slack).pass();
+  slack.say(slack.posts[0].ts, AARON, '7');
+  await service(file, slack).pass();
+  await service(file, slack).pass();
+  assert.equal(slack.answers.length, 1);
+  assert.equal(record(file).handled.length, 1);
+});
+
+test('a record that cannot be read stops the service: nothing is posted or read, and it is not replaced', async (t) => {
+  const file = ledger(t, [card()]);
+  fs.writeFileSync(stateOf(file), '{"version":1');
+  const slack = fakeSlack();
+  const r = await service(file, slack).pass();
+  assert.match(r.errors[0], /cannot be read/);
+  assert.deepEqual([slack.posts.length, slack.fetched], [0, 0]);
+  assert.equal(fs.readFileSync(stateOf(file), 'utf8'), '{"version":1');
+});
+
+test('a post is in the record before its thread is written to the ledger, so a failed ledger write never reposts it', async (t) => {
+  const file = ledger(t, [card()]);
+  const slack = fakeSlack();
+  await service(file, slack, { ledger: { link: () => { throw Object.assign(new Error('refused'), { code: 'EPERM' }); } } }).pass();
+  assert.equal(Object.keys(record(file).threads).length, 1);
+  assert.equal(read(file)[0].humanQA[0].slack, undefined);
+  await service(file, slack).pass();
+  assert.equal(slack.posts.length, 1);
+  assert.deepEqual(read(file)[0].humanQA[0].slack, { channel: CH, ts: slack.posts[0].ts });
 });
