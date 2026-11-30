@@ -60,3 +60,28 @@ test('Given the setting off, when the app starts the scheduler, then nothing is 
   assert.equal(opened, 0);
   assert.deepEqual(notStarted, []);
 });
+
+test('Given the setting on, when the app starts the scheduler, then the run output folder is registered as private and made readable by its owner only', (t) => {
+  const registered = [];
+  const { d } = deps(t, { registerPrivateDir: (dir, what) => registered.push([dir, what]) });
+  startScheduledRuns(d);
+  const { runFilesDir } = loadTs('src/main/scheduledRuns.ts').scheduledRunsFolders(d.userData);
+  assert.ok(registered.some(([dir]) => dir === runFilesDir), 'registered as a private folder');
+  assert.equal(fs.statSync(runFilesDir).mode & 0o777, 0o700);
+});
+
+test('Given the setting on, when the scheduler builds its runner, then the seat writes the CLI\'s output to files in the run output folder', async (t) => {
+  const S = loadTs('src/core/scheduler/store.ts');
+  const seats = [];
+  const { d } = deps(t, {
+    openStore: (root) => { const s = S.openSchedulerStore({ path: path.join(path.dirname(root), 'state', 'core.db'), hiveRoots: [root] }); t.after(() => s.close()); return s; },
+    makeRunner: (seat) => { seats.push(seat); return async () => { throw new Error('not run'); }; },
+  });
+  d.hive.scheduledRunSeat = () => ({ hiveRoot: d.hive.root(), settingsDir: '/s' });
+  const service = startScheduledRuns(d);
+  await service.ready;
+  await service.stop(0);
+  const { runFilesDir } = loadTs('src/main/scheduledRuns.ts').scheduledRunsFolders(d.userData);
+  assert.equal(seats.length, 1);
+  assert.equal(seats[0].outputDir, runFilesDir);
+});
