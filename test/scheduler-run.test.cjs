@@ -802,3 +802,23 @@ test('Given a run whose first attempt was interrupted, when it is started again,
   assert.deepEqual(attempts, [2]);
   assert.equal(store.run('r-x').attempt, 2);
 });
+
+// Every scheduled run carries a spend cap. The import refuses a definition without one; a definition stored some other
+// way (an older build, a hand-edited database) is still never run without one.
+for (const [label, spoil] of [['no cap', (d) => { delete d.maxBudgetUsd; }], ['a zero cap', (d) => { d.maxBudgetUsd = 0; }], ['a cap written as text', (d) => { d.maxBudgetUsd = '5'; }], ['a null cap', (d) => { d.maxBudgetUsd = null; }]]) {
+  test(`Given a stored task with ${label}, when it is due, then its run fails naming the cap and the runner is never called`, LIMIT, async (t) => {
+    const f = floor(t);
+    const store = open(t, f);
+    const def = taskDef(f);
+    spoil(def);
+    store.putTask(def, at(0, 6));
+    const { runner, jobs } = stub(f);
+    const s = new Scheduler({ store, hiveRoot: f.hiveRoot, runner, now: () => at(1, 7, 20) });
+    await s.tick();
+    assert.equal(jobs.length, 0, 'the runner was not called');
+    const [run] = store.runs();
+    assert.equal(run.state, 'failed');
+    assert.match(run.failure, /spend cap/);
+    assert.equal(ledgerRows(f).length, 1, 'nothing was spent, so no cost row');
+  });
+}

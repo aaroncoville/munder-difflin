@@ -25,7 +25,7 @@ import type { ScheduledTask } from './task';
 export const CORE_DB_FILE = 'core.db';
 
 /** The schema version of the scheduler's tables this code writes. */
-export const SCHEDULER_SCHEMA_VERSION = 2;
+export const SCHEDULER_SCHEMA_VERSION = 3;
 
 /** What a core module declares about its part of core.db and of the hive. */
 export interface CoreModuleDeclaration {
@@ -102,6 +102,8 @@ const MIGRATIONS: ReadonlyArray<string | ((db: DatabaseSync) => void)> = [
      lease_ms INTEGER NOT NULL
    );`,
   (db) => addMissingColumns(db, 'scheduler_runs', RUNNER_COLUMNS),
+  // Version 3: the earliest time a run may start, for a run re-queued until a usage limit resets.
+  (db) => addMissingColumns(db, 'scheduler_runs', [['not_before', 'INTEGER']]),
 ];
 
 /** A core.db path that may not be used, or a database that may not be opened. */
@@ -177,6 +179,8 @@ export interface StoredRun {
   runnerMarker: string | null;
   /** Why the run's cost row or done mail could not be written at the last try, while it is "ran". */
   effectsError: string | null;
+  /** The earliest time the run may start (epoch ms): set on a run re-queued until a usage limit resets. */
+  notBefore: number | null;
 }
 
 /** A runner's process, recorded so that a later scheduler can tell whether it is still running. */
@@ -197,6 +201,7 @@ function toRun(r: Row): StoredRun {
       : { pid: Number(r.runner_pid), pgid: num(r.runner_pgid), host: String(r.runner_host), started: (r.runner_started as string | null) ?? null },
     runnerMarker: (r.runner_marker as string | null) ?? null,
     effectsError: (r.effects_error as string | null) ?? null,
+    notBefore: num(r.not_before),
   };
 }
 
@@ -225,6 +230,11 @@ export class SchedulerStore {
   putTask(def: ScheduledTask, now = Date.now()): void {
     this.db.prepare(`INSERT INTO scheduler_tasks (id, definition, created_at, updated_at) VALUES (?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET definition = excluded.definition, updated_at = excluded.updated_at`).run(def.id, JSON.stringify(def), now, now);
+  }
+
+  /** Removes a task's definition, so it is no longer ticked; its runs are kept as a record. */
+  removeTask(id: string): void {
+    this.db.prepare('DELETE FROM scheduler_tasks WHERE id = ?').run(id);
   }
 
   getTask(id: string): ScheduledTask | null {

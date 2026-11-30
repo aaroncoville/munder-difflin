@@ -19,6 +19,7 @@
  * Everything here runs in the Electron main process.
  */
 import { agentEnabledPlugins, agentPluginList, claudeUserDir, knownPluginIds } from './agentPlugins';
+import type { HeadlessRunnerSeat } from '../core/scheduler/headlessRunner';
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
@@ -473,7 +474,14 @@ function putBackFields(now: RegistryAgent, before: RegistryAgent, wrote: Registr
 const TASK_LEDGER_WAIT_MS = 250;
 
 /** Whether the app's cost rows are being written (HiveManager.costLedgerStatus). */
-export interface CostLedgerStatus { failing: string | null; seq: number }
+export interface CostLedgerStatus {
+  failing: string | null;
+  seq: number;
+  /** Scheduled tasks paused because their runs' cost rows could not be written (core/scheduler); absent when none. */
+  scheduledPaused?: Array<{ taskId: string; runs: string[] }>;
+  /** Why the scheduler, switched on, did not start; absent when it started or is off. */
+  schedulerNotStarted?: string;
+}
 
 /** How long, when the app quits, writing the queued cost rows may take in all, lock waits included. */
 const COST_LEDGER_QUIT_WITHIN_MS = 1000;
@@ -798,6 +806,17 @@ export class HiveManager {
   }
   /** The folder staged and verified, or a HookRuntimeUnavailable. A file found changed is reported
    *  as changed before it is staged afresh from the app's own text. */
+  /** What a scheduled headless run in this hive needs besides its task (core/scheduler/headlessRunner.ts): the hive,
+   *  the seat settings folder and the staged hook runtime, and a plugin map with every plugin the owner has turned
+   *  off, since a run nobody watches gets no plugin. Throws when any of them cannot be had. */
+  scheduledRunSeat(): HeadlessRunnerSeat {
+    const hiveRoot = this.root();
+    if (!hiveRoot) throw new Error('no hive is open');
+    if (!this.seatSettingsDir) throw new Error('no seat settings folder is set');
+    if (!this.hookRuntimeDir) throw new Error('no hook runtime folder is set');
+    const enabledPlugins = agentEnabledPlugins(knownPluginIds(claudeUserDir()), []);
+    return { hiveRoot, settingsDir: this.seatSettingsDir, hookRuntime: this.stagedRuntime(), enabledPlugins, noPlugins: Object.keys(enabledPlugins).length === 0 };
+  }
   private stagedRuntime(): StagedHookRuntime {
     const dir = this.hookRuntimeDir as string;
     try {
@@ -4269,6 +4288,30 @@ export class HiveManager {
     },
   });
 
+  /** Scheduled tasks paused because their runs' cost rows could not be written, as the scheduler last reported. */
+  private scheduledPaused: Array<{ taskId: string; runs: string[] }> = [];
+
+  /** Why the scheduler, switched on, did not start (shown on the task board), or null. */
+  private schedulerNotStarted: string | null = null;
+
+  /** Takes why the scheduler did not start, and tells the window, so the task board shows it. */
+  setSchedulerNotStarted(why: string | null): void {
+    if (why === this.schedulerNotStarted) return;
+    this.schedulerNotStarted = why;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
+
+  /** Takes the scheduler's paused tasks (after each tick) and tells the window when they change, on the cost rows'
+   *  status, so the task board shows them on the same notice line. */
+  setScheduledPaused(paused: ReadonlyArray<{ taskId: string; runs: readonly string[] }>): void {
+    const next = paused.map((p) => ({ taskId: p.taskId, runs: [...p.runs] }));
+    if (JSON.stringify(next) === JSON.stringify(this.scheduledPaused)) return;
+    this.scheduledPaused = next;
+    this.costLedgerSeq++;
+    try { this.emit?.('hive:costLedgerStatus', this.costLedgerStatus()); } catch { /* a window that is gone */ }
+  }
+
   /** Why the app's cost rows are not being written, while they are not; null while they are. */
   private costLedgerFailing: string | null = null;
   /** Counts the changes of costLedgerFailing the window is told about, so it can tell an older status from a newer. */
@@ -4278,7 +4321,11 @@ export class HiveManager {
    *  change. The window is sent this ('hive:costLedgerStatus') when a failure has lasted and when the rows are
    *  written again; it keeps the status with the highest `seq` it has seen. */
   costLedgerStatus(): CostLedgerStatus {
-    return { failing: this.costLedgerFailing, seq: this.costLedgerSeq };
+    return {
+      failing: this.costLedgerFailing, seq: this.costLedgerSeq,
+      ...(this.scheduledPaused.length ? { scheduledPaused: this.scheduledPaused } : {}),
+      ...(this.schedulerNotStarted ? { schedulerNotStarted: this.schedulerNotStarted } : {}),
+    };
   }
 
   /** For quitting: write the queued cost rows now, within `withinMs` in all (lock waits included). Rows still queued
