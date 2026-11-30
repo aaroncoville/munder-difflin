@@ -129,6 +129,9 @@ export const DEFAULT_LEASE_MS = 120_000;
 /** How many times one run's runner may be started before a run interrupted again is marked failed. */
 export const MAX_RUN_ATTEMPTS = 2;
 
+/** The suffix of a re-queued run's slot key: a slot is re-queued at most once. */
+const REQUEUE_SUFFIX = '~limit1';
+
 /** How many of a task's runs may have spent with their cost rows unwritten before the task is paused. */
 export const MAX_UNRECORDED_RUNS = 2;
 
@@ -519,13 +522,17 @@ export class Scheduler {
    *  the same slot, with the same frozen definition, is queued to start then, in the same write that ends this one. */
   private requeue(run: StoredRun, lease: HeldLease, resetAt: number | null): StoredRun['state'] {
     const now = this.now();
-    if (resetAt === null) {
+    const fail = (why: string): StoredRun['state'] => {
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, effects_error = NULL, ended_at = ? WHERE id = ?",
-        'the run was stopped by a usage limit, and the reset time could not be read from the CLI\'s output, so it is not re-queued', now, run.id);
+        `the run was stopped by a usage limit, and ${why}, so it is not re-queued`, now, run.id);
       return 'failed';
-    }
-    const m = /^(.*)~limit(\d+)$/.exec(run.slot);
-    const slot = m ? `${m[1]}~limit${Number(m[2]) + 1}` : `${run.slot}~limit1`;
+    };
+    if (resetAt === null) return fail('the reset time could not be read from the CLI\'s output');
+    // A reset time that is not in the future cannot be right while the limit is still on: taken at its word, it would
+    // start the run again on every tick. It is treated as unreadable.
+    if (resetAt <= now) return fail(`the reset time it gave (${new Date(resetAt).toISOString()}) is not in the future`);
+    if (run.slot.endsWith(REQUEUE_SUFFIX)) return fail('this slot was already re-queued once');
+    const slot = `${run.slot}${REQUEUE_SUFFIX}`;
     const id = runIdFor(run.taskId, slot);
     this.store.write(() => {
       if (!ownsLease(this.store, lease)) throw new LeaseLost(`the lease on task ${lease.taskId} was taken over`);

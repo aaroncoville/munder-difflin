@@ -132,14 +132,43 @@ test('Given a run stopped by a limit whose reset time cannot be read, when it en
   assert.match(runs[0].failure, /usage limit.*reset time could not be read/);
 });
 
-test('Given a limit whose reset time has already passed when the run ends, when ticks go on, then the re-queued run starts on the next tick', LIMIT, async (t) => {
+test('Given a limit whose reset time is not in the future when the run ends, when ticks go on, then the run fails as if no reset time were given, and nothing is re-queued', LIMIT, async (t) => {
   const f = floor(t);
   const store = open(t, f);
   store.putTask(taskDef(f), at(0, 6));
-  const { runner, jobs } = sequence(f, [limited(at(1, 7))]);
+  const { runner, jobs } = sequence(f, [limited(at(1, 7)), limited(at(1, 7, 20))]);
   const s = new Scheduler({ store, hiveRoot: f.hiveRoot, runner, now: () => at(1, 7, 20) });
-  await s.tick();
-  await s.tick();
-  assert.equal(jobs.length, 2);
-  assert.deepEqual(store.runs().map((r) => r.state), ['failed', 'done']);
+  for (let i = 0; i < 5; i++) await s.tick();
+  assert.equal(jobs.length, 1, 'started once');
+  const runs = store.runs();
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].state, 'failed');
+  assert.match(runs[0].failure, /usage limit.*reset time.*not in the future/);
 });
+
+test('Given a usage limit that stays on, when the scheduler ticks every minute for thirty minutes, then the slot is re-queued exactly once and nothing more starts until the next slot', LIMIT, async (t) => {
+  const f = floor(t);
+  const store = open(t, f);
+  store.putTask(taskDef(f), at(1, 6));
+  const clock = { now: at(1, 7, 20) };
+  const jobs = [];
+  const runner = async (job) => {
+    jobs.push(job);
+    return { run: limited(clock.now + 5 * 60_000), done: true, doneReason: null };
+  };
+  const s = new Scheduler({ store, hiveRoot: f.hiveRoot, runner, now: () => clock.now });
+  for (let i = 0; i < 30; i++) {
+    await s.tick();
+    clock.now += 60_000;
+  }
+  assert.equal(jobs.length, 2, 'the slot\'s run and its one re-queue');
+  const runs = store.runs();
+  assert.deepEqual(runs.map((r) => r.state), ['failed', 'failed']);
+  assert.match(runs[1].failure, /usage limit.*already re-queued once/);
+  assert.equal(ledgerRows(f).filter((r) => r.run_id).length, 2, 'one cost row per launch');
+  clock.now = at(2, 7, 20);
+  await s.tick();
+  assert.equal(jobs.length, 3, 'the next slot runs');
+  assert.equal(jobs[2].slot, '2026-11-22T07:19');
+});
+
