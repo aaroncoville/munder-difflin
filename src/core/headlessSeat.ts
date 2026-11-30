@@ -39,7 +39,7 @@
  * timeout has no result object, so its cost is unknown: totalCostUsd is null, not 0.
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, rmSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, openSync, readSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { CLAUDE_CONFIG_KEEP } from './claudeEnv';
@@ -465,21 +465,49 @@ function overBoundError(stream: 'stdout' | 'stderr', limit: number): string {
   return `the CLI's ${stream} passed the output bound of ${limit} bytes, so it was killed`;
 }
 
-/** Up to `limit` bytes of a file (never through a link), and whether it holds more. Empty when it cannot be read. */
-export function readBounded(file: string, limit: number): { text: string; over: boolean } {
+/** Up to `limit` bytes of a file (never through a link), whether it holds more, and its size and last write. Only a
+ *  file that is not there is `missing`; any other failure to open or read it is an `error`, never an empty file. */
+export function readBounded(file: string, limit: number): { text: string; over: boolean; missing: boolean; error: string | null; size: number; mtimeMs: number | null } {
+  const none = { text: '', over: false, size: 0, mtimeMs: null };
   let fd: number;
-  try { fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch { return { text: '', over: false }; }
+  try { fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? { ...none, missing: true, error: null } : { ...none, missing: false, error: `${code ?? 'error'}: ${(e as Error).message}` };
+  }
   try {
-    const size = fstatSync(fd).size;
-    const buf = Buffer.alloc(Math.min(size, limit));
+    const st = fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(st.size, limit));
     let got = 0;
     while (got < buf.length) {
       const n = readSync(fd, buf, got, buf.length - got, got);
       if (n === 0) break;
       got += n;
     }
-    return { text: buf.subarray(0, got).toString('utf8'), over: size > limit };
+    return { text: buf.subarray(0, got).toString('utf8'), over: st.size > limit, missing: false, error: null, size: st.size, mtimeMs: st.mtimeMs };
+  } catch (e) {
+    return { ...none, missing: false, error: (e as Error).message };
   } finally {
+    closeSync(fd);
+  }
+}
+
+/** The last `bytes` of a file (never through a link), or null when it cannot be read: for a result line at the end of
+ *  output that passed the bound. */
+export function readTail(file: string, bytes: number): string | null {
+  let fd: number;
+  try { fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch { return null; }
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - start);
+    let got = 0;
+    while (got < buf.length) {
+      const n = readSync(fd, buf, got, buf.length - got, start + got);
+      if (n === 0) break;
+      got += n;
+    }
+    return buf.subarray(0, got).toString('utf8');
+  } catch { return null; } finally {
     closeSync(fd);
   }
 }
@@ -552,6 +580,8 @@ export function runHeadlessSeat(o: HeadlessSeatOptions): Promise<HeadlessRun> {
         const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
         fds.push(openSync(files.stdout, flags, 0o600));
         fds.push(openSync(files.stderr, flags, 0o600));
+        // The mode given at creation is narrowed by the umask the app inherited; the owner must still read them back.
+        for (const fd of fds) fchmodSync(fd, 0o600);
       } catch (e) {
         closeFds();
         finish(null, null, `the CLI was not started: its output file could not be made new: ${(e as Error).message}`);

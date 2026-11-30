@@ -121,3 +121,26 @@ test('Given the output of a CLI that has gone, with no exit code, when it is jud
   assert.equal(failed.ok, false);
   assert.equal(failed.complete, true);
 });
+
+test('Given a restrictive umask, when the seat makes its output files, then they are still readable and writable by their owner', LIMIT, async (t) => {
+  const f = floor(t, { stdout: `${JSON.stringify(SUCCESS)}\n` });
+  const old = process.umask(0o377);
+  let r;
+  try { r = await H.runHeadlessSeat(f.opts()); } finally { process.umask(old); }
+  assert.equal(r.ok, true, r.error);
+  assert.equal(fs.statSync(H.headlessOutputFiles(f.outputDir, 'r-1.a1').stdout).mode & 0o777, 0o600);
+});
+
+test('Given a file that cannot be opened for another reason than being missing, when it is read back, then the reader says it is unreadable, not empty', (t) => {
+  const f = floor(t, { stdout: '' });
+  const p = path.join(f.outputDir, 'locked');
+  fs.writeFileSync(p, 'x');
+  fs.chmodSync(p, 0o000);
+  t.after(() => { try { fs.chmodSync(p, 0o600); } catch { /* removed with its folder */ } });
+  const r = H.readBounded(p, 100);
+  assert.equal(r.missing, false);
+  assert.match(r.error ?? '', /EACCES/);
+  const gone = H.readBounded(path.join(f.outputDir, 'nothing'), 100);
+  assert.equal(gone.missing, true);
+  assert.equal(gone.error, null);
+});
