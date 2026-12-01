@@ -139,3 +139,21 @@ test('an unscoped seat, which sends no token, is recorded from its frames as bef
   await hooks.handle({ hive_seat_id: 'victim', agent_id: 'victim', session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Grep', tool_input: {} });
   assert.equal(hooks.lastToolFor('victim'), 'Grep');
 });
+
+// A scheduled run of an agent holds a token of its own. It is not the agent's seat, so it does not make an unscoped
+// seat count as one that always sends a token: the seat's own tokenless calls are still recorded while the run is
+// in flight.
+test('an unscoped seat\'s last tool is still recorded while a scheduled run of its agent holds a token', async (t) => {
+  const { hooks, work, token } = await scopedFloor(t);
+  const hive = hooks.hive;
+  await hive.ensureAgent({ id: 'victim', name: 'Victim', provider: 'claude', cwd: work }, { spawnId: 'pty-victim', scopedRoots: false });
+  hive.scheduledHookIdentity({ agentId: 'victim', cwd: work, runId: 'r-1' });
+  await hooks.handle({ hive_seat_id: 'victim', agent_id: 'victim', session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Grep', tool_input: {} });
+  assert.equal(hooks.lastToolFor('victim'), 'Grep', 'its own tokenless call is recorded');
+  // A scoped seat with a scheduled run in flight keeps its own rule.
+  hive.scheduledHookIdentity({ agentId: 'cx', cwd: work, runId: 'r-2' });
+  await hooks.handle({ hive_seat_id: 'cx', agent_id: 'cx', session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Missing', tool_input: {} });
+  assert.equal(hooks.lastToolFor('cx'), undefined, 'a scoped seat still needs its own token');
+  await hooks.handle({ hive_seat_id: 'cx', agent_id: 'cx', hive_spawn: token, session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Own', tool_input: {} });
+  assert.equal(hooks.lastToolFor('cx'), 'Own');
+});
