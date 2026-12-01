@@ -735,10 +735,10 @@ export class HiveManager {
     this.startedSpawns.delete(spawnId);
     this.startedRoots.delete(spawnId);
   }
-  /** Whether the app holds a spawn token for this agent now (a spawn of it was started scoped, and not retired):
-   *  its real hooks then always send one. */
+  /** Whether the app holds a spawn token for this agent's seat now (a spawn of it was started scoped, and not
+   *  retired): its real hooks then always send one. A scheduled run's token is not the seat's and does not count. */
   seatHoldsSpawnToken(agentId: string): boolean {
-    for (const s of this.spawnScopes.values()) if (s.agentId === agentId && s.token) return true;
+    for (const s of this.spawnScopes.values()) if (s.agentId === agentId && s.token && s.scheduled !== true) return true;
     return false;
   }
   /** The policy of the scoped spawn a hook call's token names, or undefined: a token the app did not issue. */
