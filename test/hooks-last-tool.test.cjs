@@ -96,3 +96,17 @@ test('a long tool name is cut to 80 characters', async (t) => {
   await fire('PreToolUse', { tool_name: 'x'.repeat(500_000) });
   assert.equal(hooks.lastToolFor('cx'), 'x'.repeat(80));
 });
+
+test('a seat removed from the hive leaves the record at the next call recorded', async (t) => {
+  const { hooks, token } = await scopedFloor(t);
+  await hooks.handle({ hive_seat_id: 'cx', agent_id: 'cx', hive_spawn: token, session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} });
+  assert.equal(hooks.lastToolFor('cx'), 'Bash');
+  const hive = hooks.hive;
+  const file = path.join(hive.root(), 'registry.json');
+  const reg = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete reg.agents.cx;
+  fs.writeFileSync(file, JSON.stringify(reg));
+  await hooks.handle({ hive_seat_id: 'victim', agent_id: 'victim', session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: {} });
+  assert.equal(hooks.lastToolBySeat.has('cx'), false, 'its entry is dropped');
+  assert.equal(hooks.lastToolFor('victim'), 'Read');
+});

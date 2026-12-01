@@ -410,15 +410,19 @@ export class HookServer {
 
   /** Keeps the frame's tool as its seat's last, only for a seat the hive has registered and only when the frame's
    *  token, if it carries one, is that seat's own; the name is cut to LAST_TOOL_MAX. A frame written to the socket by
-   *  hand therefore cannot set another seat's value, and the record is bounded by the roster. */
+   *  hand therefore cannot set another seat's value; and seats removed from the hive are dropped, so the record is
+   *  bounded by the roster. */
   private noteLastTool(seatId: string, p: HookPayload): void {
     try {
-      if (!Object.hasOwn(this.hive.registry().agents, seatId)) return;
+      const agents = this.hive.registry().agents;
+      if (!Object.hasOwn(agents, seatId)) return;
       if (typeof p.hive_spawn === 'string' && p.hive_spawn) {
         const policy = this.hive.spawnPolicy(p.hive_spawn);
         if (policy && policy.agentId !== seatId) return;
       }
       this.lastToolBySeat.set(seatId, (p.tool_name as string).slice(0, LAST_TOOL_MAX));
+      // A seat removed from the hive since leaves the record here: there is no other point where the server hears of it.
+      for (const id of this.lastToolBySeat.keys()) if (!Object.hasOwn(agents, id)) this.lastToolBySeat.delete(id);
     } catch { /* display only: never in the way of the hook */ }
   }
 
