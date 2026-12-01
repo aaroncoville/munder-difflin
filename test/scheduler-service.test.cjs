@@ -291,3 +291,29 @@ test('Given a task paused by two lost attempts, when its definition file is re-s
   await resumed.stop(0);
   assert.equal(calls(s.f).length, 1, 'resumed by the re-saved definition');
 });
+
+test('Given a store that fails to close, when the service stops, then stop still resolves, and the failure is logged', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const real = s.o.openStore;
+  const service = V.startSchedulerService({ ...s.o, openStore: () => { const st = real(); const close = st.close.bind(st); let once = true; st.close = () => { close(); if (once) { once = false; throw new Error('close failed'); } }; return st; } });
+  await service.ready;
+  await service.stop(0);
+  assert.match(s.logged.find((e) => e.kind === 'scheduler-store-close-failed')?.reason ?? '', /close failed/);
+});
+
+test('Given a run whose hook identity cannot be stored, when the service runs it, then that is logged', LIMIT, async (t) => {
+  const s = setup(t, {});
+  const store = S.openSchedulerStore({ path: s.f.dbPath, hiveRoots: [s.f.hiveRoot] });
+  store.putTask(taskDef(s.f), at(0, 6));
+  store.db.exec("CREATE TRIGGER no_hook BEFORE UPDATE OF hook_token ON scheduler_runs WHEN NEW.hook_token IS NOT NULL BEGIN SELECT RAISE(ABORT, 'database is locked'); END;");
+  store.close();
+  fs.writeFileSync(path.join(s.o.tasksDir, 'scan.json'), JSON.stringify(taskDef(s.f)));
+  const runner = () => async (job) => {
+    try { job.onHookIdentity({ token: 'q'.repeat(32), agentId: 'a', cwd: '/w' }); } catch { /* the runner starts the CLI without it */ }
+    return { run: headlessRun(), done: true, doneReason: null };
+  };
+  const service = V.startSchedulerService({ ...s.o, runner, now: () => at(3, 9) });
+  await service.ready;
+  t.after(() => service.stop(0));
+  assert.equal(s.logged.filter((e) => e.kind === 'scheduler-hook-identity-not-stored').length, 1);
+});

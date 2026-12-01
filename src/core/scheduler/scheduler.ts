@@ -113,6 +113,9 @@ export interface RunJob {
    *  run id and attempt): see the header. If it throws, the runner must not
    *  start the process. */
   onLaunch: (marker: string) => void;
+  /** The runner calls this with the hook identity it was issued for this attempt, before it starts the process, so
+   *  the scheduler stores it with the run. */
+  onHookIdentity?: (h: { token: string; agentId: string; cwd: string }) => void;
 }
 
 /** What a runner returns: the finished headless run, and whether its output is in place. */
@@ -211,6 +214,10 @@ export interface SchedulerOptions {
   bootTime?: () => number | null;
   /** Sends a signal (process.kill); for tests. */
   kill?: (pid: number, sig: NodeJS.Signals) => void;
+  /** Stops the app holding a run's hook token, once the attempt it was issued for is over. */
+  releaseHookToken?: (token: string) => void;
+  /** Where the scheduler reports an event the app keeps in its log. */
+  log?: (event: Record<string, unknown>) => void;
   hooks?: SchedulerHooks;
 }
 
@@ -615,6 +622,7 @@ export class Scheduler {
 
   /** Records a run left running from what its output files say (readRunResult, not 'none'), and returns how it ends. */
   private recordFromFiles(run: StoredRun, lease: HeldLease, read: Exclude<RunFileResult, { kind: 'none' }>, problem: (error: string) => void): StoredRun['state'] {
+    this.dropHook(run.id);
     if (read.kind === 'unreadable') {
       this.loseRun(run, lease, `its result could not be read (${read.why}), so what it spent is unknown; its output files are kept, and it is not started again`, { terminal: true, keepFiles: true });
       return 'failed';
@@ -659,6 +667,7 @@ export class Scheduler {
    *  result cannot be read): it counts toward the pause for unrecorded spend, and god is told, once per attempt. A
    *  terminal one ends the run failed with no cost row; otherwise the run may be started again. */
   private loseRun(run: StoredRun, lease: HeldLease, why: string, o: { terminal: boolean; keepFiles: boolean }): void {
+    this.dropHook(run.id);
     const reason = `attempt ${run.attempt}: ${why}`;
     if (o.terminal) {
       this.guarded(lease, "UPDATE scheduler_runs SET state = 'failed', failure = ?, cost_state = 'none', cost_reason = ?, mail_state = 'none', lost_attempts = COALESCE(lost_attempts, 0) + 1, lost_reason = ?, ended_at = ? WHERE id = ?",
@@ -675,6 +684,19 @@ export class Scheduler {
           body: `Task ${run.taskId}, run ${run.id} (slot ${run.slot}), ${reason}. No cost row could be written for it. Runs whose spend is not recorded count toward pausing the task.` });
       }
     } catch { /* the status and the board still show it */ }
+  }
+
+  /** The attempt a run's stored hook identity was issued for is over: the app stops holding its token, and the
+   *  stored copy is cleared, so a later start does not hold it again. A run that is still running, or cannot be told,
+   *  keeps it. */
+  private dropHook(runId: string): void {
+    let token: string | null = null;
+    try {
+      const r = this.store.db.prepare('SELECT hook_token FROM scheduler_runs WHERE id = ?').get(runId) as { hook_token?: string | null } | undefined;
+      token = r?.hook_token ?? null;
+      if (token) this.store.write(() => { this.store.db.prepare('UPDATE scheduler_runs SET hook_token = NULL, hook_agent = NULL, hook_cwd = NULL WHERE id = ?').run(runId); });
+    } catch { /* a closed store (a quit): the next start judges the run */ }
+    if (token) { try { this.o.releaseHookToken?.(token); } catch { /* the app's own registry */ } }
   }
 
   /** Records the runner's process on the run row; see the header. The start time is read after, off the spawn path. A
@@ -776,6 +798,18 @@ export class Scheduler {
           this.guarded(lease, 'UPDATE scheduler_runs SET runner_marker = ? WHERE id = ?', marker, started.id);
           flight.launched = true;
         },
+        onHookIdentity: (h) => {
+          // Throws unless the identity is on the run's row, read back: the runner then starts the CLI without it.
+          try {
+            this.dropHook(started.id);
+            this.guarded(lease, 'UPDATE scheduler_runs SET hook_token = ?, hook_agent = ?, hook_cwd = ? WHERE id = ?', h.token, h.agentId, h.cwd, started.id);
+            const r = this.store.db.prepare('SELECT hook_token FROM scheduler_runs WHERE id = ?').get(started.id) as { hook_token?: string | null } | undefined;
+            if (r?.hook_token !== h.token) throw new Error('the run\'s row does not show the identity after it was written');
+          } catch (e) {
+            try { this.o.log?.({ kind: 'scheduler-hook-identity-not-stored', taskId: started.taskId, runId: started.id, reason: (e as Error).message }); } catch { /* the log is best effort */ }
+            throw e;
+          }
+        },
       });
       if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');
     } catch (e) {
@@ -785,6 +819,8 @@ export class Scheduler {
       return 'failed';
     } finally {
       clearInterval(beat);
+      // The attempt is over, whatever it returned.
+      this.dropHook(run.id);
     }
     // A runner that reports a refused launch as a result rather than a throw (the shipped one does) started no CLI.
     if (flight.launchRefused && !outcome.run.ok) return this.recordStopped(flight, 'the app quit before the run\'s CLI was started');

@@ -305,3 +305,35 @@ test('Given a file name holding characters a pattern would read as syntax, when 
   assert.equal(R.commandLineNames(`claude /x/pre${name} /y/${name}`, name), true, 'a later whole mention counts');
   for (const after of ['.', '_', '-', 'a', '0']) assert.equal(R.commandLineNames(`claude /x/${name}${after}`, name), false, `followed by ${after}`);
 });
+
+test('Given a seat that gives scheduled runs a hook identity, when the adapter runs a job, then the stream gets its variables and the identity is released when the run returns or fails', async (t) => {
+  const f = floor(t);
+  const issued = [];
+  const released = [];
+  const hookIdentity = (who) => { issued.push(who); return { env: { HIVE_SOCK: '/s.sock', AGENT_ID: who.agentId, HIVE_SPAWN_TOKEN: 'sched-1' }, token: 'sched-1', release: () => released.push(who.runId) }; };
+  const stored = (j) => ({ ...j, onHookIdentity: () => {} });
+  const s = fakeStream();
+  await R.headlessStreamRunner({ ...seat(f), hookIdentity }, { runHeadlessStream: s.fn })(stored(job(f)));
+  assert.deepEqual(issued, [{ agentId: AGENT, cwd: f.work, runId: 'r-abc' }]);
+  assert.deepEqual(s.seen[0].seatEnv, { HIVE_SOCK: '/s.sock', AGENT_ID: AGENT, HIVE_SPAWN_TOKEN: 'sched-1' });
+  assert.equal('hookIdentity' in s.seen[0], false, 'not passed on to the stream');
+  assert.deepEqual(released, ['r-abc']);
+  await assert.rejects(R.headlessStreamRunner({ ...seat(f), hookIdentity }, { runHeadlessStream: async () => { throw new Error('boom'); } })(stored(job(f))));
+  assert.deepEqual(released, ['r-abc', 'r-abc'], 'released when the stream throws too');
+});
+
+test('Given a seat with no hook identity (no hive socket), when the adapter runs a job, then the stream gets no seat variables', async (t) => {
+  const f = floor(t);
+  const s = fakeStream();
+  await R.headlessStreamRunner({ ...seat(f), hookIdentity: () => null }, { runHeadlessStream: s.fn })(job(f));
+  assert.equal(s.seen[0].seatEnv, undefined);
+});
+
+test('Given a job that cannot store a hook identity, when the adapter runs it, then the stream gets no seat variables and the identity is let go', async (t) => {
+  const f = floor(t);
+  let released = 0;
+  const s = fakeStream();
+  await R.headlessStreamRunner({ ...seat(f), hookIdentity: () => ({ env: { HIVE_SOCK: '/s', AGENT_ID: AGENT, HIVE_SPAWN_TOKEN: 't' }, token: 't', release: () => { released++; } }) }, { runHeadlessStream: s.fn })(job(f));
+  assert.equal(s.seen[0].seatEnv, undefined);
+  assert.equal(released, 1);
+});

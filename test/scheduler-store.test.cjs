@@ -127,7 +127,7 @@ test('Given a version-2 core.db, when the store opens it, then it is brought to 
   assert.equal(store.run('r1').notBefore, 5);
 });
 
-test('Given a version-3 core.db, when the store opens it, then it is brought to version 4 with no attempt counted as lost', (t) => {
+test('Given a version-3 core.db, when the store opens it, then it is brought to the current version with no attempt counted as lost and no hook identity held', (t) => {
   const f = floor(t);
   const raw = new DatabaseSync(f.dbPath);
   raw.exec(V1.replace("VALUES ('scheduler', 1)", "VALUES ('scheduler', 3)")
@@ -135,7 +135,9 @@ test('Given a version-3 core.db, when the store opens it, then it is brought to 
   raw.close();
   const store = S.openSchedulerStore({ path: f.dbPath, hiveRoots: [f.hiveRoot] });
   t.after(() => store.close());
-  assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, 4);
+  assert.equal(store.db.prepare('SELECT version FROM core_schema WHERE module = ?').get('scheduler').version, S.SCHEDULER_SCHEMA_VERSION);
+  assert.equal(S.SCHEDULER_SCHEMA_VERSION, 5);
   assert.equal(store.run('r1').lostAttempts, 0);
+  assert.deepEqual(store.heldHookIdentities(), []);
   assert.equal(store.run('r1').lostReason, null);
 });

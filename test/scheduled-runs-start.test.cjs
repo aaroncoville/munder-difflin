@@ -32,6 +32,8 @@ function deps(t, more = {}) {
         setScheduledPaused: () => {},
         setScheduledLost: () => {},
         setScheduledUnconfirmed: () => {},
+        holdScheduledToken: () => {},
+        releaseScheduledToken: () => {},
         setSchedulerNotStarted: (why) => notStarted.push(why),
       },
       openStore: () => { throw new Error('core.db: its scheduler tables are at schema version 9, newer than version 3'); },
@@ -146,4 +148,38 @@ test('Given an output folder already there that others can read, or a link in it
     assert.equal(startScheduledRuns(d), null);
     assert.match(notStarted[0] ?? '', /not a private folder/);
   }
+});
+
+test('Given a run left running with a stored hook token, when the app starts the scheduler, then the hive holds that token again at once, and lets go of it when recovery closes the attempt', async (t) => {
+  const S = loadTs('src/core/scheduler/store.ts');
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-hook-hold-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'hive');
+  fs.mkdirSync(path.join(root, 'agents', 'a1', 'outbox'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'cost-ledger.jsonl'), '');
+  const dbPath = path.join(base, 'state', 'core.db');
+  const def = { id: 'daily-scan', agentId: 'a1', prompt: 'p', schedule: { daily: '07:19' }, model: 'm', maxBudgetUsd: 3, outputFile: path.join(root, 'out.md'), cwd: root, roots: [] };
+  const seed = S.openSchedulerStore({ path: dbPath, hiveRoots: [root] });
+  seed.putTask(def, Date.now() - 86_400_000);
+  seed.db.prepare(`INSERT INTO scheduler_runs (id, task_id, slot, slot_at, state, snapshot, claimed_at, attempt, started_at, hook_token, hook_agent, hook_cwd)
+    VALUES ('r-left', 'daily-scan', '2026-11-21T07:19', 1, 'running', ?, 1, 1, ?, ?, 'a1', ?)`).run(JSON.stringify(def), Date.now() - 60_000, 'k'.repeat(32), root);
+  seed.close();
+  const held = [];
+  const released = [];
+  const logged_ = deps(t, { openStore: (r) => S.openSchedulerStore({ path: dbPath, hiveRoots: [r] }), makeRunner: () => async () => { throw new Error('no CLI here'); } });
+  const d = logged_.d;
+  // The task's definition file, as the operator saved it: the service ticks only the tasks its folder holds.
+  const tasksDir = path.join(d.userData, 'scheduled-tasks');
+  fs.mkdirSync(tasksDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(tasksDir, 'scan.json'), JSON.stringify(def));
+  d.hive.root = () => root;
+  d.hive.scheduledRunSeat = () => ({});
+  d.hive.holdScheduledToken = (h) => held.push(h);
+  d.hive.releaseScheduledToken = (tk) => released.push(tk);
+  const s = startScheduledRuns(d);
+  t.after(() => s.stop(0));
+  assert.deepEqual(held, [{ runId: 'r-left', token: 'k'.repeat(32), agentId: 'a1', cwd: root }], 'held before the start returns');
+  await s.ready;
+  await s.stop(0);
+  assert.deepEqual(released, ['k'.repeat(32)], 'its CLI had gone: the attempt is closed and its token let go');
 });

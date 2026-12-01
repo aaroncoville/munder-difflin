@@ -28,7 +28,11 @@ import type { Runner } from './scheduler';
 import type { SchedulerStore, StoredRun } from './store';
 
 /** What a seat needs besides the task definition. */
-export type HeadlessRunnerSeat = Omit<HeadlessStreamOptions, 'prompt' | 'agentId' | 'model' | 'maxBudgetUsd' | 'cwd' | 'outputFile' | 'timeoutMs' | 'effects' | 'onSpawn' | 'onLaunch' | 'launchKey'>;
+export type HeadlessRunnerSeat = Omit<HeadlessStreamOptions, 'prompt' | 'agentId' | 'model' | 'maxBudgetUsd' | 'cwd' | 'outputFile' | 'timeoutMs' | 'effects' | 'onSpawn' | 'onLaunch' | 'launchKey'> & {
+  /** The variables that let one run's hooks reach the app while it runs (Hive.scheduledHookIdentity), and how to
+   *  revoke them when the run returns; null when there is no hive socket, and then the hooks fail open. */
+  hookIdentity?: (who: { agentId: string; cwd: string; runId: string }) => { env: Record<string, string>; token?: string; release: () => void } | null;
+};
 
 /** The time limit of a scheduled run whose definition sets none. */
 export const DEFAULT_SCHEDULED_TIMEOUT_MS = 30 * 60_000;
@@ -40,13 +44,35 @@ export interface HeadlessRunnerDeps {
 const LEFT_TO_SCHEDULER: HeadlessCost = { costRecorded: false, costReason: 'recorded by the scheduler, keyed by the run id', row: null };
 
 export function headlessStreamRunner(seat: HeadlessRunnerSeat, deps: HeadlessRunnerDeps = { runHeadlessStream: realRunHeadlessStream }): Runner {
+  const { hookIdentity, ...seatOptions } = seat;
   return async (job) => {
     const s = job.snapshot;
     const writable = seatWriteRoots({ root: seat.hiveRoot, agentId: s.agentId, isGod: seat.isGod === true, cwd: s.cwd });
     const outside = s.roots.find((r) => !writable.some((w) => holds(w, r)));
     if (outside) throw new Error(`the task names ${outside}, which is outside the seat's write roots (${writable.join(', ')})`);
+    // Without one (or if it cannot be issued) the run's hooks fail open, as when the app is closed.
+    let id: ReturnType<NonNullable<typeof hookIdentity>> = null;
+    try { id = hookIdentity?.({ agentId: s.agentId, cwd: s.cwd, runId: job.runId }) ?? null; } catch { id = null; }
+    // A CLI carries an identity only once it is stored with its run, so a restarted app can hold it again for a CLI
+    // that outlived this one. Not stored, the token is let go and the run starts with none: its hooks fail open.
+    if (id) {
+      let stored = false;
+      if (id.token && job.onHookIdentity) {
+        try { job.onHookIdentity({ token: id.token, agentId: s.agentId, cwd: s.cwd }); stored = true; } catch { stored = false; }
+      }
+      if (!stored) { id.release(); id = null; }
+    }
+    try {
+      return await runOne(job, s, id);
+    } finally {
+      id?.release();
+    }
+  };
+
+  async function runOne(job: Parameters<Runner>[0], s: Parameters<Runner>[0]['snapshot'], id: { env: Record<string, string> } | null): ReturnType<Runner> {
     const result = await deps.runHeadlessStream({
-      ...seat,
+      ...seatOptions,
+      ...(id ? { seatEnv: id.env } : {}),
       prompt: s.prompt, agentId: s.agentId, model: s.model, cwd: s.cwd, outputFile: s.outputFile,
       maxBudgetUsd: job.maxBudgetUsd,
       timeoutMs: s.timeoutMs ?? DEFAULT_SCHEDULED_TIMEOUT_MS,
@@ -56,7 +82,7 @@ export function headlessStreamRunner(seat: HeadlessRunnerSeat, deps: HeadlessRun
       effects: { recordCost: () => LEFT_TO_SCHEDULER, publish: () => '' },
     });
     return { run: result.run, done: result.done, doneReason: result.doneReason };
-  };
+  }
 }
 
 export interface LaunchSettingsSweep {
