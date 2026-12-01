@@ -216,6 +216,8 @@ export interface SchedulerOptions {
   kill?: (pid: number, sig: NodeJS.Signals) => void;
   /** Stops the app holding a run's hook token, once the attempt it was issued for is over. */
   releaseHookToken?: (token: string) => void;
+  /** Where the scheduler reports an event the app keeps in its log. */
+  log?: (event: Record<string, unknown>) => void;
   hooks?: SchedulerHooks;
 }
 
@@ -797,8 +799,16 @@ export class Scheduler {
           flight.launched = true;
         },
         onHookIdentity: (h) => {
-          this.dropHook(started.id);
-          this.guarded(lease, 'UPDATE scheduler_runs SET hook_token = ?, hook_agent = ?, hook_cwd = ? WHERE id = ?', h.token, h.agentId, h.cwd, started.id);
+          // Throws unless the identity is on the run's row, read back: the runner then starts the CLI without it.
+          try {
+            this.dropHook(started.id);
+            this.guarded(lease, 'UPDATE scheduler_runs SET hook_token = ?, hook_agent = ?, hook_cwd = ? WHERE id = ?', h.token, h.agentId, h.cwd, started.id);
+            const r = this.store.db.prepare('SELECT hook_token FROM scheduler_runs WHERE id = ?').get(started.id) as { hook_token?: string | null } | undefined;
+            if (r?.hook_token !== h.token) throw new Error('the run\'s row does not show the identity after it was written');
+          } catch (e) {
+            try { this.o.log?.({ kind: 'scheduler-hook-identity-not-stored', taskId: started.taskId, runId: started.id, reason: (e as Error).message }); } catch { /* the log is best effort */ }
+            throw e;
+          }
         },
       });
       if (!outcome || typeof outcome !== 'object' || !outcome.run) throw new Error('the runner returned no run');

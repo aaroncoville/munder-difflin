@@ -219,3 +219,54 @@ test('the runner reports the identity it was issued to its run before the stream
     onHookIdentity: (h) => order.push(`stored ${h.token.slice(0, 2)} ${h.agentId}`) });
   assert.deepEqual(order, [`stored hh ${AGENT}`, 'stream', 'released']);
 });
+
+// A scheduled CLI carries a hook identity only once that identity is stored with its run, so a restarted app can
+// hold it again. When the store write fails, the token is let go and the run starts with no identity at all, its hooks
+// failing open as when the app is closed; the run itself goes on.
+function adapterRun(t, { failStore, dropStore }) {
+  const x = scheduled(t, null);
+  const logged = [];
+  const issued = [];
+  const seen = [];
+  const seat = { hiveRoot: x.f.hiveRoot, settingsDir: path.join(x.f.base, 'settings'), hookRuntime: { dir: '/staged' }, enabledPlugins: {}, noPlugins: true,
+    hookIdentity: (who) => { const id = { token: 'p'.repeat(32), released: 0 }; issued.push(id); return { env: { HIVE_SOCK: '/s', AGENT_ID: who.agentId, HIVE_SPAWN_TOKEN: id.token }, token: id.token, release: () => { id.released++; } }; } };
+  const runner = R.headlessStreamRunner(seat, { runHeadlessStream: async (o) => {
+    seen.push({ seatEnv: o.seatEnv, releasedBefore: issued[0].released, row: x.store.db.prepare('SELECT state, hook_token FROM scheduler_runs').get() });
+    return { run: headlessRun(), done: true, doneReason: null };
+  } });
+  // A write that seems to succeed while the row does not keep the token.
+  if (dropStore) x.store.db.exec("CREATE TRIGGER drop_hook AFTER UPDATE OF hook_token ON scheduler_runs WHEN NEW.hook_token IS NOT NULL BEGIN UPDATE scheduler_runs SET hook_token = NULL WHERE id = NEW.id; END;");
+  if (failStore) x.store.db.exec("CREATE TRIGGER no_hook BEFORE UPDATE OF hook_token ON scheduler_runs WHEN NEW.hook_token IS NOT NULL BEGIN SELECT RAISE(ABORT, 'database is locked'); END;");
+  const s = new Scheduler({ store: x.store, hiveRoot: x.f.hiveRoot, runFilesDir: x.runFilesDir, now: () => at(1, 7, 20), processTable: async () => [], runner,
+    releaseHookToken: (tk) => x.released.push(tk), log: (e) => logged.push(e) });
+  return { ...x, s, logged, issued, seen };
+}
+
+test('when the hook identity cannot be stored with its run, the run starts with no identity, its token let go, and is recorded', LIMIT, async (t) => {
+  const x = adapterRun(t, { failStore: true });
+  await x.s.tick();
+  assert.equal(x.seen.length, 1, 'the run goes on');
+  assert.equal(x.seen[0].seatEnv, undefined, 'no HIVE_SOCK, AGENT_ID or token reach the CLI');
+  assert.equal(x.seen[0].releasedBefore, 1, 'the token is let go before the CLI starts');
+  assert.equal(x.seen[0].row.hook_token, null);
+  assert.equal(x.store.runs()[0].state, 'done', 'and it is recorded');
+  assert.deepEqual(x.logged.filter((e) => e.kind === 'scheduler-hook-identity-not-stored').map((e) => e.runId), [x.store.runs()[0].id], 'said once');
+});
+
+test('when the hook identity is stored, the CLI starts with it and the row shows it while it runs', LIMIT, async (t) => {
+  const x = adapterRun(t, { failStore: false });
+  await x.s.tick();
+  assert.deepEqual(Object.keys(x.seen[0].seatEnv).sort(), ['AGENT_ID', 'HIVE_SOCK', 'HIVE_SPAWN_TOKEN']);
+  assert.equal(x.seen[0].releasedBefore, 0);
+  assert.equal(x.seen[0].row.hook_token, 'p'.repeat(32), 'stored before the CLI starts');
+  assert.equal(x.issued[0].released, 1, 'let go once the runner returns');
+  assert.deepEqual(x.logged.filter((e) => e.kind === 'scheduler-hook-identity-not-stored'), []);
+});
+
+test('when the row does not show the identity after it was written, the run starts with no identity', LIMIT, async (t) => {
+  const x = adapterRun(t, { dropStore: true });
+  await x.s.tick();
+  assert.equal(x.seen[0].seatEnv, undefined);
+  assert.equal(x.seen[0].releasedBefore, 1);
+  assert.equal(x.logged.filter((e) => e.kind === 'scheduler-hook-identity-not-stored').length, 1);
+});

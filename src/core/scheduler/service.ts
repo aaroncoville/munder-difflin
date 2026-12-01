@@ -194,7 +194,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;
-      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable, runFilesDir: o.runFilesDir, releaseHookToken: o.releaseHookToken });
+      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable, runFilesDir: o.runFilesDir, releaseHookToken: o.releaseHookToken, log: o.log });
       const survivors = await scheduler.sweepQuitSurvivors();
       if (survivors.length) o.log({ kind: 'scheduler-quit-survivors-stopped', runs: survivors });
       if (stopped) return;

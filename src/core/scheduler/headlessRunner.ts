@@ -53,9 +53,15 @@ export function headlessStreamRunner(seat: HeadlessRunnerSeat, deps: HeadlessRun
     // Without one (or if it cannot be issued) the run's hooks fail open, as when the app is closed.
     let id: ReturnType<NonNullable<typeof hookIdentity>> = null;
     try { id = hookIdentity?.({ agentId: s.agentId, cwd: s.cwd, runId: job.runId }) ?? null; } catch { id = null; }
-    // Stored with the run, so a restarted app can hold it again for a CLI that outlives this one. Not stored, it still
-    // works while this app runs.
-    if (id?.token) { try { job.onHookIdentity?.({ token: id.token, agentId: s.agentId, cwd: s.cwd }); } catch { /* see above */ } }
+    // A CLI carries an identity only once it is stored with its run, so a restarted app can hold it again for a CLI
+    // that outlived this one. Not stored, the token is let go and the run starts with none: its hooks fail open.
+    if (id) {
+      let stored = false;
+      if (id.token && job.onHookIdentity) {
+        try { job.onHookIdentity({ token: id.token, agentId: s.agentId, cwd: s.cwd }); stored = true; } catch { stored = false; }
+      }
+      if (!stored) { id.release(); id = null; }
+    }
     try {
       return await runOne(job, s, id);
     } finally {
