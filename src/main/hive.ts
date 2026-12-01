@@ -735,6 +735,12 @@ export class HiveManager {
     this.startedSpawns.delete(spawnId);
     this.startedRoots.delete(spawnId);
   }
+  /** Whether the app holds a spawn token for this agent now (a spawn of it was started scoped, and not retired):
+   *  its real hooks then always send one. */
+  seatHoldsSpawnToken(agentId: string): boolean {
+    for (const s of this.spawnScopes.values()) if (s.agentId === agentId && s.token) return true;
+    return false;
+  }
   /** The policy of the scoped spawn a hook call's token names, or undefined: a token the app did not issue. */
   spawnPolicy(token: unknown): SpawnPolicy | undefined {
     const key = typeof token === 'string' && token ? this.spawnTokens.get(token) : undefined;

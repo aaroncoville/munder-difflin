@@ -111,6 +111,9 @@ const sameMark = (a: FileMark | null, b: FileMark | null): boolean =>
  *  run), a stranger (another live instance — never touched), or us. */
 type PathOwner = 'nobody' | 'other' | 'self';
 
+/** The longest tool name kept as a seat's last tool. */
+const LAST_TOOL_MAX = 80;
+
 export class HookServer {
   private server: Server | null = null;
   /** This process's identity, echoed back by the ownership ping so a probe can
@@ -402,6 +405,33 @@ export class HookServer {
     return this.transcriptPaths.get(agentId);
   }
 
+  /** The last tool each seat called, from its PreToolUse frames, by the seat the app spawned. */
+  private lastToolBySeat = new Map<string, string>();
+
+  /** Keeps the frame's tool as its seat's last: only for a seat the hive has registered; never from a frame whose
+   *  token the app holds for another seat; and, for a seat the app holds a spawn token for (its real hooks always
+   *  send it), only from a frame carrying that seat's own held token. The name is cut to LAST_TOOL_MAX. Seats removed
+   *  from the hive are dropped, so the record is bounded by the roster. */
+  private noteLastTool(seatId: string, p: HookPayload): void {
+    try {
+      const agents = this.hive.registry().agents;
+      if (!Object.hasOwn(agents, seatId)) return;
+      const policy = typeof p.hive_spawn === 'string' && p.hive_spawn ? this.hive.spawnPolicy(p.hive_spawn) : undefined;
+      if (policy && policy.agentId !== seatId) return;
+      // A seat the app holds a token for always sends it: a frame without that seat's own held token is not its hooks'.
+      if (!policy && this.hive.seatHoldsSpawnToken(seatId)) return;
+      this.lastToolBySeat.set(seatId, (p.tool_name as string).slice(0, LAST_TOOL_MAX));
+      // A seat removed from the hive since leaves the record here: there is no other point where the server hears of it.
+      for (const id of this.lastToolBySeat.keys()) if (!Object.hasOwn(agents, id)) this.lastToolBySeat.delete(id);
+    } catch { /* display only: never in the way of the hook */ }
+  }
+
+  /** The last tool a seat called, as its hooks reported it (PreToolUse), or undefined before any call. Read by the
+   *  fleet snapshot for a seat that reports no telemetry spans (Codex). */
+  lastToolFor(seatId: string): string | undefined {
+    return this.lastToolBySeat.get(seatId);
+  }
+
   /** The latest context-window accounting for an agent (current tokens + the real
    *  window size), or undefined if no statusLine tick has fired for it yet. */
   contextFor(agentId: string): { tokens: number; limit: number; ts: number } | undefined {
@@ -484,6 +514,9 @@ export class HookServer {
       }
       return {};
     }
+
+    // Recorded before any gate: a call the operator or a gate refuses was still the seat's last tool call.
+    if (event === 'PreToolUse' && seatId && typeof p.tool_name === 'string' && p.tool_name) this.noteLastTool(seatId, p);
 
     // Before every gate and early return below: a finished call must free its heavy-job slot even
     // when the agent is halted or the hook answers with queued context.
