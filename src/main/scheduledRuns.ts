@@ -29,6 +29,8 @@ export interface ScheduledRunsDeps {
     setScheduledLost: (lost: Array<{ taskId: string; runId: string; reason: string }>) => void;
     setScheduledUnconfirmed: (unconfirmed: Array<{ taskId: string; runId: string; since: number }>) => void;
     setSchedulerNotStarted: (why: string | null) => void;
+    holdScheduledToken: (h: { runId: string; token: string; agentId: string; cwd: string }) => void;
+    releaseScheduledToken: (token: string) => void;
   };
   /** Opens core.db for the hive at `hiveRoot`. */
   openStore: (hiveRoot: string) => SchedulerStore;
@@ -83,6 +85,9 @@ export function startScheduledRuns(d: ScheduledRunsDeps): SchedulerService | nul
       onPaused: (paused) => d.hive.setScheduledPaused(paused),
       onLost: (lost) => d.hive.setScheduledLost(lost),
       onUnconfirmed: (unconfirmed) => d.hive.setScheduledUnconfirmed(unconfirmed),
+      // A run's hook token outlives an app restart while the run is running (scheduler store).
+      holdHookToken: (h) => d.hive.holdScheduledToken(h),
+      releaseHookToken: (token) => d.hive.releaseScheduledToken(token),
       onNotStarted: notStarted,
     });
   } catch (e) {

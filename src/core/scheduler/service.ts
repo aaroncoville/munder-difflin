@@ -45,6 +45,11 @@ export const SCHEDULER_TICK_MS = 60_000;
 
 export interface SchedulerServiceOptions {
   settings: SchedulerServiceSettings;
+  /** Holds again, as a scheduled run's, the hook token stored with a run still running from before this start. Called
+   *  for each such run as the service starts, before it returns, so before the app takes any hook call. */
+  holdHookToken?: (h: { runId: string; token: string; agentId: string; cwd: string }) => void;
+  /** Stops holding a run's hook token once the attempt it was issued for is over. */
+  releaseHookToken?: (token: string) => void;
   /** The hive the runs belong to; null when none is open (then the service does not start). */
   hiveRoot: () => string | null;
   /** The folder the task definitions are read from. */
@@ -146,6 +151,11 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
     try { o.onNotStarted?.(reason); } catch { /* best effort */ }
     return null;
   }
+  // A run still running from before this start may have a CLI that outlived the app: its hook token is held again
+  // now, synchronously, so its calls are a scheduled run's from the first one the app takes.
+  try {
+    for (const h of store.heldHookIdentities()) { try { o.holdHookToken?.(h); } catch { /* that run's calls are then unknown */ } }
+  } catch (e) { o.log({ kind: 'scheduler-hook-tokens-not-held', reason: (e as Error).message }); }
   let stopped = false;
   let timer: unknown = null;
   let lastLogged = '';
@@ -184,7 +194,7 @@ export function startSchedulerService(o: SchedulerServiceOptions): SchedulerServ
       const swept = await sweepLaunchSettings({ store, settingsDir: o.settingsDir, hiveRoot, processTable: o.processTable, now });
       if (swept.removed.length || swept.error) o.log({ kind: 'scheduler-launch-sweep', removed: swept.removed.length, error: swept.error });
       if (stopped) return;
-      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable, runFilesDir: o.runFilesDir });
+      scheduler = new Scheduler({ store, hiveRoot, runner: o.runner(), now, processTable: o.processTable, runFilesDir: o.runFilesDir, releaseHookToken: o.releaseHookToken });
       const survivors = await scheduler.sweepQuitSurvivors();
       if (survivors.length) o.log({ kind: 'scheduler-quit-survivors-stopped', runs: survivors });
       if (stopped) return;

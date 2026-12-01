@@ -25,7 +25,7 @@ import type { ScheduledTask } from './task';
 export const CORE_DB_FILE = 'core.db';
 
 /** The schema version of the scheduler's tables this code writes. */
-export const SCHEDULER_SCHEMA_VERSION = 4;
+export const SCHEDULER_SCHEMA_VERSION = 5;
 
 /** What a core module declares about its part of core.db and of the hive. */
 export interface CoreModuleDeclaration {
@@ -110,6 +110,9 @@ const MIGRATIONS: ReadonlyArray<string | ((db: DatabaseSync) => void)> = [
     addMissingColumns(db, 'scheduler_runs', [['lost_attempts', 'INTEGER'], ['lost_reason', 'TEXT']]);
     addMissingColumns(db, 'scheduler_tasks', [['def_mtime', 'INTEGER']]);
   },
+  // Version 5: the hook identity issued to a run's current attempt (its spawn token, agent and working folder), so a
+  // restarted app can hold it again for a CLI that outlived the app.
+  (db) => addMissingColumns(db, 'scheduler_runs', [['hook_token', 'TEXT'], ['hook_agent', 'TEXT'], ['hook_cwd', 'TEXT']]),
 ];
 
 /** A core.db path that may not be used, or a database that may not be opened. */
@@ -247,6 +250,13 @@ export class SchedulerStore {
   taskFileMtime(id: string): number | null {
     const r = this.db.prepare('SELECT def_mtime FROM scheduler_tasks WHERE id = ?').get(id) as Row | undefined;
     return r && r.def_mtime !== null && r.def_mtime !== undefined ? Number(r.def_mtime) : null;
+  }
+
+  /** The hook identities stored with runs that are still running: a restarted app holds each again, so a CLI that
+   *  outlived the app is still known as its scheduled run. A closed run's is never listed. */
+  heldHookIdentities(): Array<{ runId: string; token: string; agentId: string; cwd: string }> {
+    const rows = this.db.prepare("SELECT id, hook_token, hook_agent, hook_cwd FROM scheduler_runs WHERE state = 'running' AND hook_token IS NOT NULL AND hook_agent IS NOT NULL AND hook_cwd IS NOT NULL ORDER BY id").all() as Row[];
+    return rows.map((r) => ({ runId: String(r.id), token: String(r.hook_token), agentId: String(r.hook_agent), cwd: String(r.hook_cwd) }));
   }
 
   /** Clears the count of the task's attempts whose spend could not be known (their reasons are kept), lifting a pause

@@ -31,7 +31,7 @@ import type { SchedulerStore, StoredRun } from './store';
 export type HeadlessRunnerSeat = Omit<HeadlessStreamOptions, 'prompt' | 'agentId' | 'model' | 'maxBudgetUsd' | 'cwd' | 'outputFile' | 'timeoutMs' | 'effects' | 'onSpawn' | 'onLaunch' | 'launchKey'> & {
   /** The variables that let one run's hooks reach the app while it runs (Hive.scheduledHookIdentity), and how to
    *  revoke them when the run returns; null when there is no hive socket, and then the hooks fail open. */
-  hookIdentity?: (who: { agentId: string; cwd: string; runId: string }) => { env: Record<string, string>; release: () => void } | null;
+  hookIdentity?: (who: { agentId: string; cwd: string; runId: string }) => { env: Record<string, string>; token?: string; release: () => void } | null;
 };
 
 /** The time limit of a scheduled run whose definition sets none. */
@@ -53,6 +53,9 @@ export function headlessStreamRunner(seat: HeadlessRunnerSeat, deps: HeadlessRun
     // Without one (or if it cannot be issued) the run's hooks fail open, as when the app is closed.
     let id: ReturnType<NonNullable<typeof hookIdentity>> = null;
     try { id = hookIdentity?.({ agentId: s.agentId, cwd: s.cwd, runId: job.runId }) ?? null; } catch { id = null; }
+    // Stored with the run, so a restarted app can hold it again for a CLI that outlives this one. Not stored, it still
+    // works while this app runs.
+    if (id?.token) { try { job.onHookIdentity?.({ token: id.token, agentId: s.agentId, cwd: s.cwd }); } catch { /* see above */ } }
     try {
       return await runOne(job, s, id);
     } finally {

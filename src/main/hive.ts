@@ -744,17 +744,27 @@ export class HiveManager {
   /** What a scheduled run's CLI is given so its hooks reach the app while it runs: the hive socket, its agent's id
    *  and a spawn token of its own, whose policy holds its writes to the agent's roots and marks its calls as a
    *  scheduled run's (HookServer). `release` revokes the token when the run is over. Null with no hive. */
-  scheduledHookIdentity(who: { agentId: string; cwd: string; runId: string }): { env: Record<string, string>; release: () => void } | null {
+  scheduledHookIdentity(who: { agentId: string; cwd: string; runId: string }): { env: Record<string, string>; token: string; release: () => void } | null {
     const sock = this.sockPath();
     if (!sock) return null;
     const token = randomBytes(16).toString('hex');
-    const key = `scheduled:${who.runId}:${token}`;
+    this.holdScheduledToken({ ...who, token });
+    return { env: { HIVE_SOCK: sock, AGENT_ID: who.agentId, HIVE_SPAWN_TOKEN: token }, token, release: () => this.releaseScheduledToken(token) };
+  }
+  /** Holds `token` as a scheduled run's, for its agent and working folder: when it is issued, and again at start for a
+   *  run still running from before (its CLI may have outlived the app). */
+  holdScheduledToken(h: { runId: string; token: string; agentId: string; cwd: string }): void {
+    const key = `scheduled:${h.runId}:${h.token}`;
     // The variables the headless seat passes its CLI that say where its temp folders are, as its write roots read them.
     const env: Record<string, string> = {};
     for (const k of ['HOME', 'TMPDIR', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_TMPDIR']) { const v = process.env[k]; if (typeof v === 'string') env[k] = v; }
-    this.spawnScopes.set(key, { agentId: who.agentId, scoped: true, isGod: false, provider: 'claude', cwd: who.cwd, grants: [], env, token, scheduled: true });
-    this.spawnTokens.set(token, key);
-    return { env: { HIVE_SOCK: sock, AGENT_ID: who.agentId, HIVE_SPAWN_TOKEN: token }, release: () => this.retireSpawn(key) };
+    this.spawnScopes.set(key, { agentId: h.agentId, scoped: true, isGod: false, provider: 'claude', cwd: h.cwd, grants: [], env, token: h.token, scheduled: true });
+    this.spawnTokens.set(h.token, key);
+  }
+  /** Stops holding a scheduled run's token; a seat's own token, or one not held, is left alone. */
+  releaseScheduledToken(token: string): void {
+    const key = this.spawnTokens.get(token);
+    if (key !== undefined && this.spawnScopes.get(key)?.scheduled === true) this.retireSpawn(key);
   }
   /** Where usage rows go (the app's local usage log); unset, none are kept. */
   private usageSink: ((row: Record<string, unknown>) => void) | null = null;
