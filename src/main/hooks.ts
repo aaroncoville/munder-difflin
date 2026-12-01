@@ -408,18 +408,18 @@ export class HookServer {
   /** The last tool each seat called, from its PreToolUse frames, by the seat the app spawned. */
   private lastToolBySeat = new Map<string, string>();
 
-  /** Keeps the frame's tool as its seat's last, only for a seat the hive has registered and only when the frame's
-   *  token, if it carries one, is that seat's own; the name is cut to LAST_TOOL_MAX. A frame written to the socket by
-   *  hand therefore cannot set another seat's value; and seats removed from the hive are dropped, so the record is
-   *  bounded by the roster. */
+  /** Keeps the frame's tool as its seat's last: only for a seat the hive has registered; never from a frame whose
+   *  token the app holds for another seat; and, for a seat the app holds a spawn token for (its real hooks always
+   *  send it), only from a frame carrying that seat's own held token. The name is cut to LAST_TOOL_MAX. Seats removed
+   *  from the hive are dropped, so the record is bounded by the roster. */
   private noteLastTool(seatId: string, p: HookPayload): void {
     try {
       const agents = this.hive.registry().agents;
       if (!Object.hasOwn(agents, seatId)) return;
-      if (typeof p.hive_spawn === 'string' && p.hive_spawn) {
-        const policy = this.hive.spawnPolicy(p.hive_spawn);
-        if (policy && policy.agentId !== seatId) return;
-      }
+      const policy = typeof p.hive_spawn === 'string' && p.hive_spawn ? this.hive.spawnPolicy(p.hive_spawn) : undefined;
+      if (policy && policy.agentId !== seatId) return;
+      // A seat the app holds a token for always sends it: a frame without that seat's own held token is not its hooks'.
+      if (!policy && this.hive.seatHoldsSpawnToken(seatId)) return;
       this.lastToolBySeat.set(seatId, (p.tool_name as string).slice(0, LAST_TOOL_MAX));
       // A seat removed from the hive since leaves the record here: there is no other point where the server hears of it.
       for (const id of this.lastToolBySeat.keys()) if (!Object.hasOwn(agents, id)) this.lastToolBySeat.delete(id);

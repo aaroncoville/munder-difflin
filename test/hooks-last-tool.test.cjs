@@ -72,7 +72,7 @@ async function scopedFloor(t) {
   const cx = await hive.ensureAgent({ id: 'cx', name: 'Cx', provider: 'claude', cwd: work }, { spawnId: 'pty-cx', scopedRoots: true });
   await hive.ensureAgent({ id: 'victim', name: 'Victim', provider: 'claude', cwd: work });
   const hooks = new HookServer(hive, () => null, () => ({ notifications: false }));
-  return { hooks, token: cx.env.HIVE_SPAWN_TOKEN };
+  return { hooks, token: cx.env.HIVE_SPAWN_TOKEN, work };
 }
 
 test('a frame carrying one seat\'s token sets nothing for another seat it names', async (t) => {
@@ -109,4 +109,33 @@ test('a seat removed from the hive leaves the record at the next call recorded',
   await hooks.handle({ hive_seat_id: 'victim', agent_id: 'victim', session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: {} });
   assert.equal(hooks.lastToolBySeat.has('cx'), false, 'its entry is dropped');
   assert.equal(hooks.lastToolFor('victim'), 'Read');
+});
+
+// A seat spawned scoped holds a spawn token, and its real hooks always send it. Its last tool is then recorded only
+// from a frame carrying a token the app holds for that seat. A seat spawned unscoped sends no token, and is recorded
+// as before.
+test('a scoped seat\'s last tool is recorded only from a frame carrying its own held token', async (t) => {
+  const { hooks, token, work } = await scopedFloor(t);
+  const hive = hooks.hive;
+  // A second spawn of the seat, whose token is then released: the seat still holds the first.
+  const second = await hive.ensureAgent({ id: 'cx', name: 'Cx', provider: 'claude', cwd: work }, { spawnId: 'pty-cx-2', scopedRoots: true });
+  const released = second.env.HIVE_SPAWN_TOKEN;
+  hive.retireSpawn('pty-cx-2');
+  const otherSeat = (await hive.ensureAgent({ id: 'pam', name: 'Pam', provider: 'claude', cwd: work }, { spawnId: 'pty-pam', scopedRoots: true })).env.HIVE_SPAWN_TOKEN;
+  const call = (tok, tool) => hooks.handle({ hive_seat_id: 'cx', agent_id: 'cx', ...(tok ? { hive_spawn: tok } : {}), session_id: 's', hook_event_name: 'PreToolUse', tool_name: tool, tool_input: {} });
+  await call(undefined, 'Missing');
+  await call('f'.repeat(32), 'MadeUp');
+  await call(released, 'Released');
+  await call(otherSeat, 'OtherSeat');
+  assert.equal(hooks.lastToolFor('cx'), undefined, 'none of those is recorded');
+  await call(token, 'Own');
+  assert.equal(hooks.lastToolFor('cx'), 'Own');
+});
+
+test('an unscoped seat, which sends no token, is recorded from its frames as before', async (t) => {
+  const { hooks, work } = await scopedFloor(t);
+  // Spawned with scoped roots off: the app holds a policy for the spawn, but no token.
+  await hooks.hive.ensureAgent({ id: 'victim', name: 'Victim', provider: 'claude', cwd: work }, { spawnId: 'pty-victim', scopedRoots: false });
+  await hooks.handle({ hive_seat_id: 'victim', agent_id: 'victim', session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Grep', tool_input: {} });
+  assert.equal(hooks.lastToolFor('victim'), 'Grep');
 });
