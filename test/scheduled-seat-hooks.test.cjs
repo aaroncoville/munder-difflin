@@ -4,9 +4,9 @@
  * app's hook gates apply to it: halt and pause, the operator's tool gate, the scoped write check and the heavy-job
  * lock. It is not the agent's interactive seat, so its calls change none of that seat's state: not its recorded
  * session (which the seat resumes), its queued steering, standing goal, mail line, idle notice or card events. In the
- * heavy-job lock it is a holder of its own. Once its token is revoked (the run ended, or the app restarted since it
- * was issued) its calls are unidentified scheduled calls: the write check fails open for them, as when the app is
- * closed, instead of refusing them.
+ * heavy-job lock it is a holder of its own. A call is a scheduled run's only while the app holds its token as one:
+ * a token it does not hold (made up, revoked when the run ended, or issued before a restart) is an unknown token,
+ * judged exactly as before.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -64,13 +64,13 @@ test('a scheduled run is given the hive socket, its agent\'s id and a scheduled 
   const id = f.hive.scheduledHookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-1' });
   assert.equal(id.env.HIVE_SOCK, f.hive.sockPath());
   assert.equal(id.env.AGENT_ID, 'jim');
-  assert.match(id.env.HIVE_SPAWN_TOKEN, /^sched-[0-9a-f]{32}$/);
+  assert.match(id.env.HIVE_SPAWN_TOKEN, /^[0-9a-f]{32}$/);
   const other = f.hive.scheduledHookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-2' });
   assert.notEqual(other.env.HIVE_SPAWN_TOKEN, id.env.HIVE_SPAWN_TOKEN, 'one per run');
   assert.equal(f.hive.scheduledRunSeat().hookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-3' }).env.AGENT_ID, 'jim', 'the scheduled seat carries it');
 });
 
-test('a scheduled run\'s writes are judged by its own roots, a refused one as a normal hook deny; once its token is revoked it fails open', async (t) => {
+test('a scheduled run\'s writes are judged by its own roots, a refused one as a normal hook deny; once its token is revoked it is an unknown token', async (t) => {
   const f = await floor(t);
   const id = f.hive.scheduledHookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-1' });
   const token = id.env.HIVE_SPAWN_TOKEN;
@@ -81,8 +81,33 @@ test('a scheduled run\'s writes are judged by its own roots, a refused one as a 
   assert.equal(denied(await f.write(token, path.join(f.root, 'agents', 'jim', 'notes.md'))), false, 'its own folder');
   assert.equal(denied(await f.write(token, path.join(f.work, 'out.md'))), false, 'its working folder');
   id.release();
-  assert.equal(denied(await f.write(token, outside)), false, 'revoked (or issued before a restart): fails open as with the app closed');
-  assert.ok(denied(await f.write('0123456789abcdef0123456789abcdef', outside)), 'a token the app did not issue that is not a scheduled one is still refused');
+  assert.ok(denied(await f.write(token, outside)), 'revoked (or issued before a restart): refused, as any token the app does not hold');
+  assert.ok(denied(await f.write(token, path.join(f.work, 'out.md'))), 'judged as an unknown token, not by the run\'s roots');
+});
+
+for (const made of ['sched-0123456789abcdef0123456789abcdef', '0123456789abcdef0123456789abcdef']) {
+  test(`a made-up token (${made.slice(0, 6)}...) is refused a protected write, whatever it looks like`, async (t) => {
+    const f = await floor(t);
+    assert.ok(denied(await f.write(made, path.join(f.root, 'agents', 'pam', 'outbox', 'x.json'))));
+    assert.ok(denied(await f.write(made, path.join(f.work, 'out.md'))), 'the same answer as any unknown token');
+  });
+}
+
+test('a token the app does not hold as a scheduled run\'s (made up, or released) gets the seat\'s own handling and no holder of its own', async (t) => {
+  const f = await floor(t);
+  const id = f.hive.scheduledHookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-1' });
+  id.release();
+  for (const token of ['sched-0123456789abcdef0123456789abcdef', id.env.HIVE_SPAWN_TOKEN]) {
+    f.hive.recordSession('jim', 's-interactive');
+    await f.frame('SessionStart', token);
+    assert.equal(f.hive.lastSession('jim'), 's-sched', 'handled as the seat, as before this change');
+    assert.ok(f.events.length > 0, 'seat events as before');
+    f.events.length = 0;
+    await f.frame('PreToolUse', token, { tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'u1' });
+    assert.deepEqual(f.lock.snapshot().map((h) => h.agentId), ['jim'], 'held as the seat, not as a holder of its own');
+    await f.frame('Stop', undefined);
+    assert.deepEqual(f.lock.snapshot(), [], 'and freed with the seat\'s turn');
+  }
 });
 
 test('a scheduled run\'s hooks leave its agent\'s interactive seat alone: session, steering, goal, mail line, notices and card events', async (t) => {
@@ -129,4 +154,25 @@ test('in the heavy-job lock a scheduled run is a holder of its own: gated, and n
   assert.equal(f.lock.snapshot().length, 1, 'the seat\'s turn ending frees nothing of the scheduled run\'s');
   await f.frame('Stop', token);
   assert.deepEqual(f.lock.snapshot(), []);
+});
+
+test('a held scheduled token sent from another seat is not that run\'s: the seat\'s own handling applies', async (t) => {
+  const f = await floor(t);
+  const token = f.hive.scheduledHookIdentity({ agentId: 'jim', cwd: f.work, runId: 'r-1' }).env.HIVE_SPAWN_TOKEN;
+  f.hive.recordSession('pam', 's-pam');
+  await f.server.handle({ hive_seat_id: 'pam', agent_id: 'pam', session_id: 's-other', hook_event_name: 'SessionStart', hive_spawn: token });
+  assert.equal(f.hive.lastSession('pam'), 's-other', 'handled as pam\'s seat, not as jim\'s scheduled run');
+  assert.ok(denied(await f.server.handle({ hive_seat_id: 'pam', agent_id: 'pam', cwd: f.work, hive_spawn: token, session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: path.join(f.work, 'x'), content: 'x' } })), 'and its write refused, the token being another agent\'s');
+});
+
+test('a seat\'s own spawn token, held but not a scheduled run\'s, gets the seat\'s own handling', async (t) => {
+  const f = await floor(t);
+  const inj = await f.hive.ensureAgent({ id: 'jim', name: 'Jim', provider: 'claude', cwd: f.work }, { spawnId: 'pty-jim', scopedRoots: true });
+  const token = inj.env.HIVE_SPAWN_TOKEN;
+  assert.ok(token, 'a scoped seat has a token');
+  f.hive.recordSession('jim', 's-interactive');
+  await f.frame('SessionStart', token);
+  assert.equal(f.hive.lastSession('jim'), 's-sched', 'its session is recorded, as any seat\'s');
+  await f.frame('PreToolUse', token, { tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'u1' });
+  assert.deepEqual(f.lock.snapshot().map((h) => h.agentId), ['jim']);
 });

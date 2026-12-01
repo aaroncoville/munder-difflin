@@ -73,7 +73,7 @@ import { mailSender, PendingMail } from '../core/mailLine';
 import { nodeLauncherScript } from './nodeLauncher';
 import { codexTrustEntry } from '../shared/codexTrust';
 import { withCodexWritableRoots, withOnlyCodexWritableRoots } from '../core/codexWritableRoots';
-import { canonical, cwdHoldsHive, cwdOutsideOwnFolder, FAIL_CLOSED_DIR, FAIL_CLOSED_FILE, ownFolderProblem, PROTECTED_WRITE_TOOLS, SCOPED_SANDBOX_PINS, SCOPED_UNSANDBOXED_COMMANDS, ScopedRootsRefused, SCHEDULED_TOKEN_PREFIX, seatWriteRoots } from '../core/writeRoots';
+import { canonical, cwdHoldsHive, cwdOutsideOwnFolder, FAIL_CLOSED_DIR, FAIL_CLOSED_FILE, ownFolderProblem, PROTECTED_WRITE_TOOLS, SCOPED_SANDBOX_PINS, SCOPED_UNSANDBOXED_COMMANDS, ScopedRootsRefused, seatWriteRoots } from '../core/writeRoots';
 import { godNameFromRegistry } from '../shared/godIdentity';
 import { appendSession } from './codexActivity';
 import { isSafeMessageId, publishMessage, sweepInboxLeftovers } from '../core/messageId';
@@ -747,7 +747,7 @@ export class HiveManager {
   scheduledHookIdentity(who: { agentId: string; cwd: string; runId: string }): { env: Record<string, string>; release: () => void } | null {
     const sock = this.sockPath();
     if (!sock) return null;
-    const token = `${SCHEDULED_TOKEN_PREFIX}${randomBytes(16).toString('hex')}`;
+    const token = randomBytes(16).toString('hex');
     const key = `scheduled:${who.runId}:${token}`;
     // The variables the headless seat passes its CLI that say where its temp folders are, as its write roots read them.
     const env: Record<string, string> = {};

@@ -562,15 +562,10 @@ export function enforcedRoots(root: string | null, agentId: string, spawned: { s
   return { root, agentId, isGod: spawned.isGod, cwd: spawned.cwd, grants: [...(spawned.grants ?? [])], temp };
 }
 
-/** The start of every token the app issues to a scheduled run (Hive.scheduledHookIdentity). */
-export const SCHEDULED_TOKEN_PREFIX = 'sched-';
-
 /** The roots a hook call is judged against, from the spawn its token names and else from the agent's spawn record:
  *  a context to judge by; 'unchecked' for a seat whose writes are not checked; 'refuse' when the call cannot be
  *  matched to a policy (a token the app did not issue or issued to another agent, or no token from a seat whose
- *  recorded spawn is scoped: a scoped spawn's process always sends its token); null for an id the app did not spawn.
- *  A scheduled run's token the app no longer holds (the run ended, or the app restarted since it was issued) is
- *  'unchecked': its CLI may still be running, and its writes are left to its own sandbox, as when the app is closed. */
+ *  recorded spawn is scoped: a scoped spawn's process always sends its token); null for an id the app did not spawn. */
 export function seatGate(
   root: string | null, seat: string, token: unknown,
   policyOf: (token: string) => { agentId: string; provider: string; isGod: boolean; cwd: string; env?: Record<string, string>; grants?: string[] } | undefined,
@@ -578,7 +573,6 @@ export function seatGate(
 ): RootsContext | 'unchecked' | 'refuse' | null {
   if (typeof token === 'string' && token) {
     const p = policyOf(token);
-    if (!p && token.startsWith(SCHEDULED_TOKEN_PREFIX)) return 'unchecked';
     if (!p || p.agentId !== seat) return 'refuse';
     const ctx = enforcedRoots(root, seat, { ...p, scoped: true });
     return ctx && ctx !== 'unchecked' ? ctx : 'refuse';
