@@ -724,9 +724,10 @@ test('a reader told which sessions are others\' never counts their rollouts', (t
 
 test('the snapshot\'s lastTool is the seat\'s last telemetry span, else the last tool its hooks reported', (t) => {
   const root = tempHome(t);
-  const registry = { cx: { name: 'Cx', provider: 'codex', cwd: root }, cl: { name: 'Cl', provider: 'claude', cwd: root }, idle: { name: 'Idle', provider: 'codex', cwd: root } };
-  const fleet = runFleetSnapshot({ root, registry, usage: [], homes: spawned(), spans: { cl: [{ tool: 'Bash' }, { tool: 'Edit' }] }, hookTools: { cx: 'shell', cl: 'Read' } });
+  const registry = { cx: { name: 'Cx', provider: 'codex', cwd: root }, cl: { name: 'Cl', provider: 'claude', cwd: root }, cl2: { name: 'Cl2', provider: 'claude', cwd: root }, idle: { name: 'Idle', provider: 'codex', cwd: root } };
+  const fleet = runFleetSnapshot({ root, registry, usage: [], homes: spawned(), spans: { cl: [{ tool: 'Bash' }, { tool: 'Edit' }] }, hookTools: { cx: 'shell', cl: 'Read', cl2: 'Grep' } });
   assert.equal(fleet.cx.lastTool, 'shell', 'a Codex seat, from its hooks');
-  assert.equal(fleet.cl.lastTool, 'Edit', 'telemetry first where there is any');
+  assert.equal(fleet.cl.lastTool, 'Edit', 'a Claude seat with spans: its last span, as before');
+  assert.equal(fleet.cl2.lastTool, 'Grep', 'a Claude seat with no span yet: its hooks\' tool, where it showed null');
   assert.equal(fleet.idle.lastTool, null, 'nothing known');
 });
