@@ -111,6 +111,9 @@ const sameMark = (a: FileMark | null, b: FileMark | null): boolean =>
  *  run), a stranger (another live instance — never touched), or us. */
 type PathOwner = 'nobody' | 'other' | 'self';
 
+/** The longest tool name kept as a seat's last tool. */
+const LAST_TOOL_MAX = 80;
+
 export class HookServer {
   private server: Server | null = null;
   /** This process's identity, echoed back by the ownership ping so a probe can
@@ -405,6 +408,20 @@ export class HookServer {
   /** The last tool each seat called, from its PreToolUse frames, by the seat the app spawned. */
   private lastToolBySeat = new Map<string, string>();
 
+  /** Keeps the frame's tool as its seat's last, only for a seat the hive has registered and only when the frame's
+   *  token, if it carries one, is that seat's own; the name is cut to LAST_TOOL_MAX. A frame written to the socket by
+   *  hand therefore cannot set another seat's value, and the record is bounded by the roster. */
+  private noteLastTool(seatId: string, p: HookPayload): void {
+    try {
+      if (!Object.hasOwn(this.hive.registry().agents, seatId)) return;
+      if (typeof p.hive_spawn === 'string' && p.hive_spawn) {
+        const policy = this.hive.spawnPolicy(p.hive_spawn);
+        if (policy && policy.agentId !== seatId) return;
+      }
+      this.lastToolBySeat.set(seatId, (p.tool_name as string).slice(0, LAST_TOOL_MAX));
+    } catch { /* display only: never in the way of the hook */ }
+  }
+
   /** The last tool a seat called, as its hooks reported it (PreToolUse), or undefined before any call. Read by the
    *  fleet snapshot for a seat that reports no telemetry spans (Codex). */
   lastToolFor(seatId: string): string | undefined {
@@ -495,7 +512,7 @@ export class HookServer {
     }
 
     // Recorded before any gate: a call the operator or a gate refuses was still the seat's last tool call.
-    if (event === 'PreToolUse' && seatId && typeof p.tool_name === 'string' && p.tool_name) this.lastToolBySeat.set(seatId, p.tool_name);
+    if (event === 'PreToolUse' && seatId && typeof p.tool_name === 'string' && p.tool_name) this.noteLastTool(seatId, p);
 
     // Before every gate and early return below: a finished call must free its heavy-job slot even
     // when the agent is halted or the hook answers with queued context.

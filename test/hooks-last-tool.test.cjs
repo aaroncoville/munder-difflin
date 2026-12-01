@@ -19,6 +19,7 @@ require.cache[electron] = {
   exports: { Notification: class { show() {} static isSupported() { return false; } } }
 };
 
+const { codexTestBase, jailHome, removeDir } = require('./codex-test-home.cjs');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { HookServer } = loadTs('src/main/hooks.ts');
 
@@ -53,4 +54,45 @@ test('other events leave it, and a subagent\'s call counts for its seat', async 
   await fire('PreToolUse', {});
   await fire('PreToolUse', { tool_name: '' });
   assert.equal(hooks.lastToolFor('cx'), 'web_search', 'a frame with no tool name, or an empty one, changes nothing');
+});
+
+// Only a seat the hive has registered is recorded, only by a frame whose token (if any) is that seat's own, and the
+// name is cut short: a hand-made frame on the socket cannot set another seat's value or grow the record without bound.
+async function scopedFloor(t) {
+  const base = codexTestBase(t, 'mdlt-');
+  jailHome(t, base);
+  const harness = path.join(base, 'h');
+  const work = path.join(base, 'work');
+  for (const d of [harness, work]) fs.mkdirSync(d, { recursive: true });
+  const hive = withSeatSettings(new HiveManager(() => harness));
+  const runtime = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mdlt-rt-')));
+  t.after(async () => { await allCommitsIdle(); removeDir(runtime); });
+  hive.setHookRuntime(runtime);
+  hive.ensureHive();
+  const cx = await hive.ensureAgent({ id: 'cx', name: 'Cx', provider: 'claude', cwd: work }, { spawnId: 'pty-cx', scopedRoots: true });
+  await hive.ensureAgent({ id: 'victim', name: 'Victim', provider: 'claude', cwd: work });
+  const hooks = new HookServer(hive, () => null, () => ({ notifications: false }));
+  return { hooks, token: cx.env.HIVE_SPAWN_TOKEN };
+}
+
+test('a frame carrying one seat\'s token sets nothing for another seat it names', async (t) => {
+  const { hooks, token } = await scopedFloor(t);
+  assert.ok(token);
+  await hooks.handle({ hive_seat_id: 'victim', agent_id: 'victim', hive_spawn: token, session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: {} });
+  assert.equal(hooks.lastToolFor('victim'), undefined);
+  await hooks.handle({ hive_seat_id: 'cx', agent_id: 'cx', hive_spawn: token, session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} });
+  assert.equal(hooks.lastToolFor('cx'), 'Bash', 'its own seat, with its own token');
+});
+
+test('frames naming ids the hive has not registered leave no record', async (t) => {
+  const { hooks, fire } = await server(t);
+  for (let i = 0; i < 50; i++) await fire('PreToolUse', { hive_seat_id: `ghost-${i}`, agent_id: `ghost-${i}`, tool_name: 'shell' });
+  assert.equal(hooks.lastToolFor('ghost-0'), undefined);
+  assert.equal(hooks.lastToolBySeat.size, 0);
+});
+
+test('a long tool name is cut to 80 characters', async (t) => {
+  const { hooks, fire } = await server(t);
+  await fire('PreToolUse', { tool_name: 'x'.repeat(500_000) });
+  assert.equal(hooks.lastToolFor('cx'), 'x'.repeat(80));
 });
